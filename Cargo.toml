@@ -1,0 +1,35 @@
+[package]
+name = "fasttlc"
+version = "0.5.0"
+edition = "2021"
+repository = "https://github.com/danialhasan/fasttlc"
+description = "100x faster drop-in TLA+ model checker in Rust with bit-packed finite-domain compilation (TLC-compatible)"
+license = "MIT"
+readme = "README.md"
+keywords = ["tla", "tlaplus", "model-checker", "formal-verification"]
+categories = ["development-tools", "command-line-utilities"]
+include = ["src/**", "lib/**", "Cargo.toml", "README.md", "LICENSE"]
+
+[lib]
+name = "fasttlc"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "fasttlc"
+path = "src/main.rs"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false, features = ["v2"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.profiling]
+inherits = "release"
+debug = true
+lto = "thin"
