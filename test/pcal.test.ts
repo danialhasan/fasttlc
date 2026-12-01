@@ -1,5 +1,5 @@
 // The PlusCal translator through the WebAssembly API. The expected translation was produced by the
-// Java translator (pcal.trans 1.12 of tla2tools); scripts/pcal-corpus.mjs compares the two at scale.
+// Java translator (pcal.trans 1.12 of tla2tools); scripts/gates/pcal-corpus.mjs compares the two at scale.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { check, translatePlusCal } from '../wasm/everystate.mjs';

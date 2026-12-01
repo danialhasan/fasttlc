@@ -1,6 +1,7 @@
 //! WebAssembly entry points (wasm32-unknown-unknown, no JS toolchain). The JS wrapper in `wasm/`
 //! instantiates the module once per check, hands over the module sources and the config, and reads
-//! back one JSON result. Imports: `env.es_print(ptr, len)` and `env.es_now() -> f64`.
+//! back one JSON result. Imports: `env.es_print(ptr, len)`, `env.es_now() -> f64` and, for a check with
+//! a state store, `env.es_sql(query, query_len, args, args_len)`.
 use crate::checker::{CheckOptions, NoEvents};
 use crate::cli::{result_json, setup_error_json};
 use crate::host::Host;
@@ -13,6 +14,49 @@ use std::rc::Rc;
 extern "C" {
     fn es_print(ptr: *const u8, len: usize);
     fn es_now() -> f64;
+    /// Runs one statement on the storage object the caller of `check` handed in (`JsSql`).
+    fn es_sql(query: *const u8, query_len: usize, args: *const u8, args_len: usize);
+}
+
+/// The state store's SQL run by JavaScript: `store.exec(query, ...bindings)` of the object given to
+/// `check`, which is the interface of a Durable Object's `ctx.storage.sql`. An argument crosses as 9
+/// bytes: a tag, then a number (tag 0: f64) or the address and length of a blob (tag 1) in
+/// this module's memory. JavaScript hands every row of a result back with `es_sql_row` before `es_sql`
+/// returns. An exception thrown by `exec` ends the check: it passes through to the caller of `check`.
+struct JsSql;
+thread_local! {
+    static ROWS: RefCell<Vec<(i64, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
+}
+impl crate::store::sql::Sql for JsSql {
+    fn exec(&mut self, query: &'static str, args: &[crate::store::sql::Arg], row: &mut dyn FnMut(i64, &[u8])) -> Result<(), String> {
+        use crate::store::sql::Arg;
+        let mut a: Vec<u8> = Vec::with_capacity(9 * args.len());
+        for x in args {
+            match x {
+                Arg::Int(i) => {
+                    a.push(0);
+                    a.extend_from_slice(&(*i as f64).to_le_bytes());
+                }
+                Arg::Blob(b) => {
+                    a.push(1);
+                    a.extend_from_slice(&(b.as_ptr() as u32).to_le_bytes());
+                    a.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                }
+            }
+        }
+        unsafe { es_sql(query.as_ptr(), query.len(), a.as_ptr(), a.len()) };
+        for (first, data) in ROWS.with(|r| std::mem::take(&mut *r.borrow_mut())) {
+            row(first, &data);
+        }
+        Ok(())
+    }
+}
+/// One row of the result of the statement `es_sql` is running: an integer and a blob. The buffer must
+/// come from `es_alloc` and is consumed.
+#[no_mangle]
+pub unsafe extern "C" fn es_sql_row(first: f64, ptr: *mut u8, len: usize) {
+    let data = Vec::from_raw_parts(ptr, len, len.max(1));
+    ROWS.with(|r| r.borrow_mut().push((first as i64, data)));
 }
 
 struct WasmHost;
@@ -78,7 +122,19 @@ pub unsafe extern "C" fn es_check(root: *mut u8, root_len: usize, cfg: *mut u8, 
     let (root, cfg_text) = (take_str(root, root_len), take_str(cfg, cfg_len));
     // The shadow stack is 64 MiB (see .cargo/config.toml); stop cleanly before it is exhausted.
     crate::eval::set_stack_limit(56 << 20);
-    let json = run(&root, &cfg_text, deadlock != 0, None);
+    let json = run(&root, &cfg_text, deadlock != 0, None, false);
+    RESULT.with(|r| {
+        *r.borrow_mut() = json.into_bytes();
+        r.borrow().as_ptr()
+    })
+}
+
+/// `es_check` with the states kept in the SQLite storage behind `env.es_sql` instead of memory.
+#[no_mangle]
+pub unsafe extern "C" fn es_check_stored(root: *mut u8, root_len: usize, cfg: *mut u8, cfg_len: usize, deadlock: i32) -> *const u8 {
+    let (root, cfg_text) = (take_str(root, root_len), take_str(cfg, cfg_len));
+    crate::eval::set_stack_limit(56 << 20);
+    let json = run(&root, &cfg_text, deadlock != 0, None, true);
     RESULT.with(|r| {
         *r.borrow_mut() = json.into_bytes();
         r.borrow().as_ptr()
@@ -103,7 +159,7 @@ pub unsafe extern "C" fn es_simulate(root: *mut u8, root_len: usize, cfg: *mut u
         check_deadlock: deadlock != 0,
         trace_file: None,
     };
-    let json = run(&root, &cfg_text, deadlock != 0, Some(opts));
+    let json = run(&root, &cfg_text, deadlock != 0, Some(opts), false);
     RESULT.with(|r| {
         *r.borrow_mut() = json.into_bytes();
         r.borrow().as_ptr()
@@ -166,7 +222,7 @@ fn setup(root: &str, cfg_text: &str) -> R<crate::model::Model> {
     crate::model::build_model(root, resolve, &cfg, Rc::new(WasmHost))
 }
 
-fn run(root: &str, cfg_text: &str, deadlock: bool, sim: Option<crate::simulate::SimOptions>) -> String {
+fn run(root: &str, cfg_text: &str, deadlock: bool, sim: Option<crate::simulate::SimOptions>, stored: bool) -> String {
     let model = match setup(root, cfg_text) {
         Ok(m) => m,
         Err(e) => return setup_error_json(&e).0,
@@ -176,7 +232,8 @@ fn run(root: &str, cfg_text: &str, deadlock: bool, sim: Option<crate::simulate::
         let out = crate::simulate::simulate(&model, &opts, &mut crate::simulate::NoSimEvents);
         return crate::simulate::sim_json(&model, &out, &opts, true);
     }
-    let (res, _checker) = crate::liveness::model_check(&model, CheckOptions { check_deadlock: deadlock && model.check_deadlock, record_graph: false, par: None }, &mut NoEvents);
+    let store: Option<Box<dyn crate::store::StateStore>> = if stored { crate::store::sql::SqlStore::new(JsSql).ok().map(|s| Box::new(s) as _) } else { None };
+    let (res, _checker) = crate::liveness::model_check(&model, CheckOptions { check_deadlock: deadlock && model.check_deadlock, record_graph: false, lncheck: Default::default(), par: None, store }, &mut NoEvents);
     result_json(&model, &res, true)
 }
 

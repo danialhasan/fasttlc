@@ -19,7 +19,7 @@
 //! differ from Java TLC's, whose generator is not reproduced.
 use crate::ast::{Res, E};
 use crate::checker::*;
-use crate::cli::{exit_code, report, result_json_with, state_text, Reporter};
+use crate::cli::{report, result_json_with, state_text, Reporter};
 use crate::eval::*;
 use crate::intern::*;
 use crate::liveness::{check_postconditions, PreparedLiveness};
@@ -203,7 +203,8 @@ impl<'a, 'o> Sim<'a, 'o> {
     }
 
     /// The successors of `s` by one action, in enumeration order.
-    fn action_successors(&self, s: &StateRef, ai: usize, out: &mut Vec<StateRef>) -> R<()> {
+    /// `defers`: for a successor that `TLCDefer` was evaluated for, its index in `out` and the expression.
+    fn action_successors(&self, s: &StateRef, ai: usize, out: &mut Vec<StateRef>, defers: &mut Vec<(usize, Value)>) -> R<()> {
         let ev = self.ev;
         let n = self.nvars;
         let actions = &self.model.actions;
@@ -215,6 +216,7 @@ impl<'a, 'o> Sim<'a, 'o> {
         ev.prime_depth.set(0);
         ev.call_depth.set(0);
         ev.n_assigned.set(0);
+        ev.deferred.take();
         ev.enumerate(a.e, &a.ctx, &mut || {
             for k in 0..n {
                 if nxt.is_undef(k) {
@@ -233,6 +235,10 @@ impl<'a, 'o> Sim<'a, 'o> {
                 }
             }
             out.push(StateData::new(nxt.snapshot(n)));
+            // (the next successor of the same enumeration has none unless TLCDefer is evaluated again)
+            if let Some(d) = ev.deferred.take() {
+                defers.push((out.len() - 1, d));
+            }
             Ok(())
         })
     }
@@ -260,9 +266,13 @@ impl<'a, 'o> Sim<'a, 'o> {
         for _ in 0..n {
             succs.clear();
             keep.clear();
+            // The expression deferred (`TLCDefer`) for each kept successor, and whether it was deferred by
+            // a predicate on the successor alone: TLC runs the last one, for the successor it chooses.
+            let mut defers: Vec<(usize, Value)> = vec![];
+            let mut kept_defer: Vec<Option<(Value, bool)>> = vec![];
             ev.stats.level.set(lvl);
             self.partial.borrow_mut().take();
-            if let Err(e) = self.action_successors(&s, index, succs) {
+            if let Err(e) = self.action_successors(&s, index, succs, &mut defers) {
                 self.stats.generated += ev.extra_generated.replace(0);
                 return Err(match *e {
                     Fail::Check { status, message } => {
@@ -278,7 +288,14 @@ impl<'a, 'o> Sim<'a, 'o> {
             }
             self.stats.generated += ev.extra_generated.replace(0);
             has_successor |= !succs.is_empty();
-            for t in succs.iter() {
+            ev.deferred.take();
+            for (ti, t) in succs.iter().enumerate() {
+                let mut defer: Option<(Value, bool)> = defers.iter().find(|d| d.0 == ti).map(|d| (d.1.clone(), false));
+                let deferred_by = |on_state: bool, defer: &mut Option<(Value, bool)>| {
+                    if let Some(d) = ev.deferred.take() {
+                        *defer = Some((d, on_state));
+                    }
+                };
                 self.stats.generated += 1;
                 ev.stats.generated.set(self.stats.generated as i64);
                 let with = |sim: &Sim| Some(sim.compress(trace, Some((t, index))));
@@ -299,6 +316,7 @@ impl<'a, 'o> Sim<'a, 'o> {
                         Ok(true) => {}
                     }
                 }
+                deferred_by(true, &mut defer);
                 ev.stats.level.set(lvl);
                 for p in &m.implied_actions {
                     match self.ck.eval_pred(p, &s, Some(t)) {
@@ -316,6 +334,7 @@ impl<'a, 'o> Sim<'a, 'o> {
                         Ok(true) => {}
                     }
                 }
+                deferred_by(false, &mut defer);
                 let admissible: R<bool> = (|| {
                     ev.stats.level.set(lvl + 1);
                     for c in &m.constraints {
@@ -323,6 +342,7 @@ impl<'a, 'o> Sim<'a, 'o> {
                             return Ok(false);
                         }
                     }
+                    deferred_by(true, &mut defer);
                     ev.stats.level.set(lvl);
                     for c in &m.action_constraints {
                         if !self.ck.eval_pred(c, &s, Some(t))? {
@@ -331,14 +351,34 @@ impl<'a, 'o> Sim<'a, 'o> {
                     }
                     Ok(true)
                 })();
+                deferred_by(false, &mut defer);
                 match admissible {
                     Err(e) => return Err(self.outcome(self.error(self.ck.describe_err(&e, true), with(self)), false, true)),
-                    Ok(true) => keep.push(t.clone()),
+                    Ok(true) => {
+                        keep.push(t.clone());
+                        kept_defer.push(defer);
+                    }
                     Ok(false) => {}
                 }
             }
             if !keep.is_empty() {
-                let t = keep[self.rng.below(keep.len())].clone();
+                let k = self.rng.below(keep.len());
+                let t = keep[k].clone();
+                if let Some((d, on_state)) = kept_defer[k].take() {
+                    if on_state {
+                        ev.set_state(&t, None);
+                    } else {
+                        ev.set_state(&s, Some(&t));
+                    }
+                    ev.stats.level.set(if on_state { lvl + 1 } else { lvl });
+                    ev.init_mode.set(false);
+                    ev.prime_depth.set(0);
+                    ev.call_depth.set(0);
+                    ev.n_assigned.set(0);
+                    if let Err(e) = ev.unthunk(&d) {
+                        return Err(self.outcome(self.error(self.ck.describe_err(&e, true), Some(self.compress(trace, Some((&t, index))))), false, true));
+                    }
+                }
                 return Ok(Some((t, index)));
             }
             index = (index + stride) % n;
@@ -461,7 +501,7 @@ impl<'a, 'o> Sim<'a, 'o> {
 /// Generates random behaviours of `model` and checks them.
 pub fn simulate(model: &Model, opts: &SimOptions, events: &mut dyn SimEvents) -> SimOutcome {
     let ev = model.ev;
-    let ck = Checker::new(model, CheckOptions { check_deadlock: opts.check_deadlock, record_graph: true, par: None });
+    let ck = Checker::new(model, CheckOptions { check_deadlock: opts.check_deadlock, record_graph: true, lncheck: crate::checker::LnCheck::Final, par: None, store: None });
     let mut rng = Rng::new(opts.seed, opts.aril);
     // RandomElement and the Randomization module follow the seed too
     ev.rng.set(rng.next() | 1);
@@ -759,15 +799,7 @@ pub(crate) fn run_cli(rep: &Reporter, model: &Model, opts: &SimOptions, deadlock
     *rep.init_label.borrow_mut() = Some(init_label(model));
     let out = simulate(model, &opts, &mut CliSim { rep, json });
     let res = &out.result;
-    let code = if res.call_stack.is_some() {
-        75
-    } else if res.code == Some(2111) {
-        76
-    } else if res.code == Some(2404) {
-        10 // a false POSTCONDITION: TLC's exit status for it
-    } else {
-        exit_code(res.status)
-    };
+    let code = crate::cli::exit_of(res);
     if json {
         rep.host.print(&format!("{}\n", sim_json(model, &out, &opts, false)));
         return code;

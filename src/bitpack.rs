@@ -18,7 +18,7 @@
 //!   exhaustively verified with `status == "ok"`.
 
 use crate::ast::*;
-use crate::checker::{classic_engine, CheckResult, Checker, Events, Outdegree, NO_PARENT};
+use crate::checker::{CheckResult, Checker, Events, Outdegree, NO_PARENT};
 use crate::compile::impure;
 use crate::eval::{captures_ctx, Bind, Ctx, Evaluator, StateData, StateRef, C};
 use crate::intern::*;
@@ -28,7 +28,7 @@ use crate::value::*;
 use std::collections::HashSet;
 use std::rc::Rc;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Barrier;
@@ -71,9 +71,29 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+#[inline(always)]
+fn fast_hash_u64(x: u64) -> u64 {
+    (x ^ (x >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+#[inline(always)]
+fn prefetch_read<T>(ptr: *const T) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack, readonly, preserves_flags));
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = ptr;
+}
+
 trait PackedWord: Copy + Eq + Send + Sync + 'static {
     const EMPTY: Self;
     const ZERO: Self;
+    const IS_U64: bool;
     fn from_u64(v: u64) -> Self;
     fn to_u64(self) -> u64;
     fn mix(self) -> u64;
@@ -98,6 +118,7 @@ trait PackedWord: Copy + Eq + Send + Sync + 'static {
 impl PackedWord for u64 {
     const EMPTY: Self = u64::MAX;
     const ZERO: Self = 0;
+    const IS_U64: bool = true;
     #[inline(always)]
     fn from_u64(v: u64) -> Self {
         v
@@ -108,7 +129,7 @@ impl PackedWord for u64 {
     }
     #[inline(always)]
     fn mix(self) -> u64 {
-        splitmix64(self)
+        fast_hash_u64(self)
     }
     #[inline(always)]
     fn get_u64(self, shift: u32, mask: u64) -> u64 {
@@ -178,6 +199,7 @@ impl PackedWord for u64 {
 impl PackedWord for u128 {
     const EMPTY: Self = u128::MAX;
     const ZERO: Self = 0;
+    const IS_U64: bool = false;
     #[inline(always)]
     fn from_u64(v: u64) -> Self {
         v as u128
@@ -259,18 +281,30 @@ impl PackedWord for u128 {
 struct PackedSet<W: PackedWord> {
     keys: Vec<W>,
     mask: usize,
+    shift: u32,
     len: usize,
 }
 
 impl<W: PackedWord> PackedSet<W> {
     fn with_capacity(cap_pow2: usize) -> Self {
         let cap = cap_pow2.max(16).next_power_of_two();
-        Self { keys: vec![W::EMPTY; cap], mask: cap - 1, len: 0 }
+        Self { keys: vec![W::EMPTY; cap], mask: cap - 1, shift: 64 - cap.trailing_zeros(), len: 0 }
+    }
+
+    #[inline(always)]
+    fn slot_of(&self, key: W) -> usize {
+        (key.mix() >> self.shift) as usize
+    }
+
+    #[inline(always)]
+    fn prefetch(&self, key: W) {
+        let i = self.slot_of(key);
+        prefetch_read(unsafe { self.keys.as_ptr().add(i) });
     }
 
     #[inline(always)]
     fn contains(&self, key: W) -> bool {
-        let mut i = (key.mix() as usize) & self.mask;
+        let mut i = self.slot_of(key);
         loop {
             let k = unsafe { *self.keys.get_unchecked(i) };
             if k == W::EMPTY {
@@ -288,7 +322,7 @@ impl<W: PackedWord> PackedSet<W> {
         if self.len * 5 >= self.keys.len() * 3 {
             self.grow();
         }
-        let mut i = (key.mix() as usize) & self.mask;
+        let mut i = self.slot_of(key);
         loop {
             let k = unsafe { *self.keys.get_unchecked(i) };
             if k == W::EMPTY {
@@ -310,9 +344,10 @@ impl<W: PackedWord> PackedSet<W> {
         let cap = self.keys.len() * 2;
         let old = std::mem::replace(&mut self.keys, vec![W::EMPTY; cap]);
         self.mask = cap - 1;
+        self.shift = 64 - cap.trailing_zeros();
         for k in old {
             if k != W::EMPTY {
-                let mut i = (k.mix() as usize) & self.mask;
+                let mut i = self.slot_of(k);
                 while self.keys[i] != W::EMPTY {
                     i = (i + 1) & self.mask;
                 }
@@ -322,7 +357,159 @@ impl<W: PackedWord> PackedSet<W> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConcInsert {
+    AlreadySeen,
+    Inserted,
+    Full,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct AtomicU64Set {
+    keys: Vec<AtomicU64>,
+    mask: usize,
+    shift: u32,
+    len: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AtomicU64Set {
+    fn alloc_empty(cap: usize) -> Vec<AtomicU64> {
+        if std::mem::size_of::<u64>() == std::mem::size_of::<AtomicU64>()
+            && std::mem::align_of::<u64>() == std::mem::align_of::<AtomicU64>()
+        {
+            let mut v = vec![u64::MAX; cap];
+            let ptr = v.as_mut_ptr() as *mut AtomicU64;
+            let len = v.len();
+            let capacity = v.capacity();
+            std::mem::forget(v);
+            // SAFETY: Checked above that u64 and AtomicU64 have identical size and alignment.
+            unsafe { Vec::from_raw_parts(ptr, len, capacity) }
+        } else {
+            (0..cap).map(|_| AtomicU64::new(u64::MAX)).collect()
+        }
+    }
+
+    fn with_capacity(cap_pow2: usize) -> Self {
+        let cap = cap_pow2.max(16).next_power_of_two();
+        Self { keys: Self::alloc_empty(cap), mask: cap - 1, shift: 64 - cap.trailing_zeros(), len: 0 }
+    }
+
+    #[inline(always)]
+    fn slot_of(&self, key: u64) -> usize {
+        (fast_hash_u64(key) >> self.shift) as usize
+    }
+
+    #[inline(always)]
+    fn prefetch(&self, key: u64) {
+        let i = self.slot_of(key);
+        prefetch_read(unsafe { self.keys.as_ptr().add(i) });
+    }
+
+    #[inline(always)]
+    fn contains(&self, key: u64) -> bool {
+        let mut i = self.slot_of(key);
+        loop {
+            let k = unsafe { self.keys.get_unchecked(i).load(Ordering::Relaxed) };
+            if k == u64::MAX {
+                return false;
+            }
+            if k == key {
+                return true;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    /// Zero-atomic sequential insert using `&mut` access (`get_mut()`).
+    #[inline(always)]
+    fn insert_mut(&mut self, key: u64) -> bool {
+        if self.len * 5 >= self.keys.len() * 3 {
+            self.grow_to(self.keys.len() * 2);
+        }
+        let mut i = self.slot_of(key);
+        loop {
+            let slot = unsafe { self.keys.get_unchecked_mut(i).get_mut() };
+            let k = *slot;
+            if k == u64::MAX {
+                *slot = key;
+                self.len += 1;
+                return true;
+            }
+            if k == key {
+                return false;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    /// Lock-free read-first concurrent insert for parallel BFS workers.
+    /// Returns `Full` if linear probing exceeds 128 slots so the caller defers to main-thread grow.
+    #[inline(always)]
+    fn insert_concurrent(&self, key: u64) -> ConcInsert {
+        let mut i = self.slot_of(key);
+        let mut probes = 0u32;
+        loop {
+            let slot = unsafe { self.keys.get_unchecked(i) };
+            let mut k = slot.load(Ordering::Relaxed);
+            loop {
+                if k == key {
+                    return ConcInsert::AlreadySeen;
+                }
+                if k == u64::MAX {
+                    match slot.compare_exchange_weak(u64::MAX, key, Ordering::Relaxed, Ordering::Relaxed) {
+                        Ok(_) => return ConcInsert::Inserted,
+                        Err(actual) => {
+                            k = actual;
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
+            probes += 1;
+            if probes >= 128 {
+                return ConcInsert::Full;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    fn ensure_room(&mut self, extra_est: usize) {
+        let need = self.len.saturating_add(extra_est);
+        let mut cap = self.keys.len();
+        let max_cap = cap.saturating_mul(4);
+        while need * 5 >= cap * 3 && cap < max_cap {
+            cap *= 2;
+        }
+        if cap > self.keys.len() {
+            self.grow_to(cap);
+        }
+    }
+
+    #[cold]
+    fn grow_to(&mut self, cap: usize) {
+        let mut old = std::mem::replace(&mut self.keys, Self::alloc_empty(cap));
+        self.mask = cap - 1;
+        self.shift = 64 - cap.trailing_zeros();
+        for slot in old.iter_mut() {
+            let k = *slot.get_mut();
+            if k != u64::MAX {
+                let mut i = self.slot_of(k);
+                while *unsafe { self.keys.get_unchecked_mut(i).get_mut() } != u64::MAX {
+                    i = (i + 1) & self.mask;
+                }
+                *unsafe { self.keys.get_unchecked_mut(i).get_mut() } = k;
+            }
+        }
+    }
+}
+
 struct DirectBitSet {
+    #[cfg(not(target_arch = "wasm32"))]
+    words: Vec<AtomicU64>,
+    #[cfg(target_arch = "wasm32")]
     words: Vec<u64>,
     len: usize,
 }
@@ -331,20 +518,43 @@ impl DirectBitSet {
     fn new(bits: u32) -> Self {
         let n_states = 1usize << bits;
         let n_words = (n_states + 63) >> 6;
-        Self { words: vec![0u64; n_words], len: 0 }
+        #[cfg(not(target_arch = "wasm32"))]
+        let words = if std::mem::size_of::<u64>() == std::mem::size_of::<AtomicU64>()
+            && std::mem::align_of::<u64>() == std::mem::align_of::<AtomicU64>()
+        {
+            let mut v = vec![0u64; n_words];
+            let ptr = v.as_mut_ptr() as *mut AtomicU64;
+            let len = v.len();
+            let cap = v.capacity();
+            std::mem::forget(v);
+            // SAFETY: Checked above that u64 and AtomicU64 have identical size and alignment.
+            unsafe { Vec::from_raw_parts(ptr, len, cap) }
+        } else {
+            (0..n_words).map(|_| AtomicU64::new(0)).collect()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let words = vec![0u64; n_words];
+        Self { words, len: 0 }
     }
 
     #[inline(always)]
     fn contains(&self, key: u64) -> bool {
         let idx = (key as usize) >> 6;
         let bit = 1u64 << (key & 63);
-        (unsafe { *self.words.get_unchecked(idx) } & bit) != 0
+        #[cfg(not(target_arch = "wasm32"))]
+        let w = unsafe { self.words.get_unchecked(idx).load(Ordering::Relaxed) };
+        #[cfg(target_arch = "wasm32")]
+        let w = unsafe { *self.words.get_unchecked(idx) };
+        (w & bit) != 0
     }
 
     #[inline(always)]
     fn insert(&mut self, key: u64) -> bool {
         let idx = (key as usize) >> 6;
         let bit = 1u64 << (key & 63);
+        #[cfg(not(target_arch = "wasm32"))]
+        let w = unsafe { self.words.get_unchecked_mut(idx).get_mut() };
+        #[cfg(target_arch = "wasm32")]
         let w = unsafe { self.words.get_unchecked_mut(idx) };
         if (*w & bit) != 0 {
             return false;
@@ -353,18 +563,49 @@ impl DirectBitSet {
         self.len += 1;
         true
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    fn insert_concurrent(&self, key: u64) -> ConcInsert {
+        let idx = (key as usize) >> 6;
+        let bit = 1u64 << (key & 63);
+        let slot = unsafe { self.words.get_unchecked(idx) };
+        if (slot.load(Ordering::Relaxed) & bit) != 0 {
+            return ConcInsert::AlreadySeen;
+        }
+        let prev = slot.fetch_or(bit, Ordering::Relaxed);
+        if (prev & bit) != 0 {
+            ConcInsert::AlreadySeen
+        } else {
+            ConcInsert::Inserted
+        }
+    }
 }
 
 enum SeenSet<W: PackedWord> {
     Hash(PackedSet<W>),
+    #[cfg(not(target_arch = "wasm32"))]
+    AtomicU64(AtomicU64Set),
     Direct(DirectBitSet),
 }
 
 impl<W: PackedWord> SeenSet<W> {
     #[inline(always)]
+    fn prefetch(&self, key: W) {
+        match self {
+            SeenSet::Hash(h) => h.prefetch(key),
+            #[cfg(not(target_arch = "wasm32"))]
+            SeenSet::AtomicU64(a) => a.prefetch(key.to_u64()),
+            SeenSet::Direct(_) => {}
+        }
+    }
+
+    #[inline(always)]
     fn contains(&self, key: W) -> bool {
         match self {
             SeenSet::Hash(h) => h.contains(key),
+            #[cfg(not(target_arch = "wasm32"))]
+            SeenSet::AtomicU64(a) => a.contains(key.to_u64()),
             SeenSet::Direct(d) => d.contains(key.to_u64()),
         }
     }
@@ -373,13 +614,49 @@ impl<W: PackedWord> SeenSet<W> {
     fn insert(&mut self, key: W) -> bool {
         match self {
             SeenSet::Hash(h) => h.insert(key),
+            #[cfg(not(target_arch = "wasm32"))]
+            SeenSet::AtomicU64(a) => a.insert_mut(key.to_u64()),
             SeenSet::Direct(d) => d.insert(key.to_u64()),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    fn supports_concurrent(&self) -> bool {
+        matches!(self, SeenSet::AtomicU64(_) | SeenSet::Direct(_))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    fn insert_concurrent(&self, key: W) -> ConcInsert {
+        match self {
+            SeenSet::AtomicU64(a) => a.insert_concurrent(key.to_u64()),
+            SeenSet::Direct(d) => d.insert_concurrent(key.to_u64()),
+            SeenSet::Hash(_) => unreachable!(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ensure_room_for_parallel(&mut self, front_len: usize) {
+        if let SeenSet::AtomicU64(a) = self {
+            a.ensure_room(front_len.saturating_mul(2));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn add_len(&mut self, delta: usize) {
+        match self {
+            SeenSet::AtomicU64(a) => a.len += delta,
+            SeenSet::Direct(d) => d.len += delta,
+            SeenSet::Hash(h) => h.len += delta,
         }
     }
 
     fn len(&self) -> usize {
         match self {
             SeenSet::Hash(h) => h.len,
+            #[cfg(not(target_arch = "wasm32"))]
+            SeenSet::AtomicU64(a) => a.len,
             SeenSet::Direct(d) => d.len,
         }
     }
@@ -1104,6 +1381,69 @@ fn collect_dom_from_pred(ev: &Evaluator, n: N, ctx: &C, hints: &mut [DomHints]) 
                     }
                 }
             }
+            E::Quant { forall: true, bounds, body } if bounds.len() == 1 => {
+                // Recognize `\A i \in 1..Len(v) : v[i] \in S` and `\A i \in DOMAIN v : v[i] \in S`
+                let b = &bounds[0];
+                if let (Some(names), None, Some(bset)) = (&b.names, &b.tuple, &b.set) {
+                    if names.len() == 1 {
+                        let idx_name = names[0];
+                        let seq_vi = match &bset.e {
+                            E::Op(K::Domain, da) if da.len() == 1 => plain_var_idx(&da[0]),
+                            E::App { args: ra, sel: None, r: rr, .. } if ra.len() == 2 => {
+                                let is_dotdot = matches!(rr.get(), Res::Def(rd) if name_str(rd.resolved().name).as_ref() == "..");
+                                if is_dotdot && matches!(eval_const_node(ev, &ra[0], ctx), Some(Value::Int(1))) {
+                                    if let E::App { args: largs, sel: None, r: lr, .. } = &ra[1].e {
+                                        if largs.len() == 1 {
+                                            if let Res::Def(ld) = lr.get() {
+                                                if name_str(ld.resolved().name).as_ref() == "Len" {
+                                                    plain_var_idx(&largs[0])
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(vi) = seq_vi {
+                            if hints[vi].seq_base.is_none() {
+                                if let E::Op(K::In, ia) = &body.e {
+                                    if ia.len() == 2 {
+                                        let is_vi_idx = match &ia[0].e {
+                                            E::FnApp { f, args: fargs } if fargs.len() == 1 => {
+                                                plain_var_idx(f) == Some(vi)
+                                                    && matches!(
+                                                        &fargs[0].e,
+                                                        E::App { name: an, args: aa, sel: None, r: ar, .. }
+                                                        if aa.is_empty() && matches!(ar.get(), Res::Local) && *an == idx_name
+                                                    )
+                                            }
+                                            _ => false,
+                                        };
+                                        if is_vi_idx {
+                                            if let Some(Value::Set(sv)) = eval_const_node(ev, &ia[1], ctx) {
+                                                if !has_filter_set(&sv) {
+                                                    hints[vi].seq_base = ScalarDom::from_set(&sv);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1172,6 +1512,28 @@ fn infer_layout(model: &Model) -> Option<StateLayout> {
     let mut seen = HashSet::new();
     for act in &model.actions {
         collect_action_hints(model.ev, act.e, &act.ctx, &mut hints, &mut seen);
+    }
+    // If `.cfg` omits `TypeOK` (common in reachability / property-only configs), consult any
+    // pure state-level module definition named `TypeOK` / `TypeInv` / `TypeInvariant` strictly
+    // as an ADVISORY hint. Soundness is preserved because every runtime write/index/append checks
+    // exact bounds and bails cleanly to the general Checker on any out-of-domain value.
+    let needs_more_hints = hints.iter().any(|h| h.dom.is_none() && h.seq_base.is_none());
+    if needs_more_hints {
+        for (nm, sym) in &model.root.syms.items {
+            if !matches!(name_str(*nm).as_ref(), "TypeOK" | "TypeOk" | "TypeInv" | "TypeInvariant" | "TypeCheck") {
+                continue;
+            }
+            if let crate::modules::Sym::Def(d) = sym {
+                let d = d.resolved();
+                if d.params.is_empty() && d.builtin.get().is_none() && d.inst.is_none() {
+                    if let Some(b) = d.body.get() {
+                        if level_of(b) <= 1 && !impure(b, &mut HashSet::new()) {
+                            collect_dom_from_pred(model.ev, b, &None, &mut hints);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let mut scalar_doms = Vec::new();
@@ -1542,6 +1904,8 @@ struct CompiledModel<W: PackedWord> {
     init_states: Option<Vec<W>>,
     init_plan: Option<BInit<W>>,
     actions: Vec<BAction<W>>,
+    /// Compact L1-resident `(mask, val)` fast-guard filter for every action (`(0, 0)` if unguarded).
+    fast_guards: Vec<(W, W)>,
     /// Flat contiguous bitmask transition table when EVERY action is a pure `BAction::BitRule`
     flat_rules: Option<Vec<(W, W, W, W, bool)>>,
     constraints: Vec<BoolExpr<W>>,
@@ -2491,7 +2855,7 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
                     collect(body, bound, free, ok);
                 }
                 E::Let { defs, body } => {
-                    for d in defs {
+                    for d in defs.iter() {
                         match d {
                             LetDef::Inst(_) => {
                                 *ok = false;
@@ -2728,7 +3092,7 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
             E::Op(k, a) => self.compile_op(*k, a, sc),
             E::Let { defs, body } => {
                 let mut inner = sc.clone();
-                for ld in defs {
+                for ld in defs.iter() {
                     match ld {
                         LetDef::Inst(_) => return None,
                         LetDef::Def(d) => {
@@ -4790,7 +5154,7 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
             }
             E::Let { defs, body } => {
                 let mut inner = sc.clone();
-                for ld in defs {
+                for ld in defs.iter() {
                     match ld {
                         LetDef::Inst(_) => return None,
                         LetDef::Def(d) => {
@@ -5789,7 +6153,7 @@ struct BfsOutcome<W: PackedWord> {
     depth: u32,
     init_generated: u64,
     init_distinct: u64,
-    outdeg: Vec<u32>,
+    outdeg: Vec<u64>,
     // Only populated when record_graph == true
     all_states: Vec<W>,
     inits: Vec<u32>,
@@ -5820,19 +6184,55 @@ struct WorkerChunk<W: PackedWord> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+struct WorkerSlot<W: PackedWord> {
+    gen: u64,
+    inserted: usize,
+    next_frontier: Vec<W>,
+    outdeg: Vec<u64>,
+    overflow: Vec<(W, usize)>,
+    overflow_fresh: Vec<u32>,
+    chunks: Vec<WorkerChunk<W>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<W: PackedWord> Default for WorkerSlot<W> {
+    fn default() -> Self {
+        Self {
+            gen: 0,
+            inserted: 0,
+            next_frontier: Vec::new(),
+            outdeg: Vec::new(),
+            overflow: Vec::new(),
+            overflow_fresh: Vec::new(),
+            chunks: Vec::new(),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 struct ParShared<W: PackedWord> {
     model: Arc<CompiledModel<W>>,
     exit: AtomicBool,
     failed: AtomicBool,
+    concurrent_seen: AtomicBool,
     next_chunk: AtomicUsize,
     chunk_size: AtomicUsize,
-    /// Raw pointers to the frozen current frontier and frozen seen set for the active level.
+    /// Raw pointers to the frozen current frontier and active seen set for the active level.
     /// Safety: main thread updates them BEFORE `start_bar.wait()` and does not mutate until
-    /// AFTER `end_bar.wait()`. Workers only read them between `start_bar.wait()` and `end_bar.wait()`.
+    /// AFTER `end_bar.wait()`. Workers only access them between `start_bar.wait()` and `end_bar.wait()`.
     frontier_ptr: AtomicUsize,
     frontier_len: AtomicUsize,
     seen_ptr: AtomicUsize,
-    outputs: std::sync::Mutex<Vec<WorkerChunk<W>>>,
+    slots: Vec<std::sync::Mutex<WorkerSlot<W>>>,
+}
+
+#[inline(always)]
+fn bump_outdeg(outdeg: &mut Vec<u64>, d: u32) {
+    let di = d as usize;
+    if outdeg.len() <= di {
+        outdeg.resize(di + 1, 0);
+    }
+    outdeg[di] += 1;
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -5840,41 +6240,46 @@ impl<W: PackedWord> ParPool<W> {
     fn new(workers: usize, model: Arc<CompiledModel<W>>) -> Self {
         let start_bar = Arc::new(Barrier::new(workers + 1));
         let end_bar = Arc::new(Barrier::new(workers + 1));
+        let mut slots = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            slots.push(std::sync::Mutex::new(WorkerSlot::default()));
+        }
         let shared = Arc::new(ParShared {
             model,
             exit: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            concurrent_seen: AtomicBool::new(false),
             next_chunk: AtomicUsize::new(0),
             chunk_size: AtomicUsize::new(256),
             frontier_ptr: AtomicUsize::new(0),
             frontier_len: AtomicUsize::new(0),
             seen_ptr: AtomicUsize::new(0),
-            outputs: std::sync::Mutex::new(Vec::new()),
+            slots,
         });
         let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
+        for wid in 0..workers {
             let sh = shared.clone();
             let sb = start_bar.clone();
             let eb = end_bar.clone();
             handles.push(std::thread::spawn(move || {
-                let mut local_seen = PackedSet::<W>::with_capacity(1 << 11);
+                let mut local_seen: Option<PackedSet<W>> = None;
                 let mut act_locals = [0u64; 16];
                 let mut inv_locals = [0u64; 16];
+                let mut batch: Vec<(W, u16, bool)> = Vec::with_capacity(256);
+                let mut batch_ends: [usize; 16] = [0; 16];
+                let mut my_next: Vec<W> = Vec::with_capacity(4096);
+                let mut my_outdeg: Vec<u64> = Vec::with_capacity(64);
+                let mut my_overflow: Vec<(W, usize)> = Vec::new();
+                let mut my_overflow_fresh: Vec<u32> = Vec::new();
                 let mut my_chunks: Vec<WorkerChunk<W>> = Vec::new();
+                const PF: usize = 12;
+
                 loop {
                     sb.wait();
                     if sh.exit.load(Ordering::Acquire) {
                         break;
                     }
-                    if local_seen.len > 0 {
-                        if local_seen.keys.len() > (1 << 12) && local_seen.len * 8 < local_seen.keys.len() {
-                            local_seen = PackedSet::<W>::with_capacity(1 << 11);
-                        } else {
-                            local_seen.keys.fill(W::EMPTY);
-                            local_seen.len = 0;
-                        }
-                    }
-                    my_chunks.clear();
+                    let conc = sh.concurrent_seen.load(Ordering::Relaxed);
                     let flen = sh.frontier_len.load(Ordering::Relaxed);
                     let fptr = sh.frontier_ptr.load(Ordering::Relaxed) as *const W;
                     let sptr = sh.seen_ptr.load(Ordering::Relaxed) as *const SeenSet<W>;
@@ -5887,124 +6292,297 @@ impl<W: PackedWord> ParPool<W> {
                     let has_cons = m.has_constraints;
                     let has_invs = m.has_invariants;
 
-                    loop {
-                        if sh.failed.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let start = sh.next_chunk.fetch_add(1, Ordering::Relaxed).saturating_mul(csz);
-                        if start >= flen {
-                            break;
-                        }
-                        let end = (start + csz).min(flen);
-                        let mut counts = Vec::with_capacity(end - start);
-                        let mut cands = Vec::new();
-                        let mut chunk_gen = 0u64;
+                    if conc {
+                        my_next.clear();
+                        my_outdeg.clear();
+                        my_overflow.clear();
+                        my_overflow_fresh.clear();
+                        let mut my_gen = 0u64;
+                        let mut my_inserted = 0usize;
                         let mut bad = false;
 
-                        if let Some(rules) = m.flat_rules.as_deref() {
-                            'states_br: for &cur in &frontier[start..end] {
-                                let mut emitted_any = false;
-                                let c0 = cands.len();
-                                for (ai, &(gm, gv, wk, ws, check_inv)) in rules.iter().enumerate() {
-                                    if cur.bitand(gm) == gv {
-                                        emitted_any = true;
-                                        chunk_gen += 1;
-                                        let nxt = cur.bitand(wk).bitor(ws);
+                        'chunks_c: loop {
+                            if sh.failed.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let start = sh.next_chunk.fetch_add(1, Ordering::Relaxed).saturating_mul(csz);
+                            if start >= flen {
+                                break;
+                            }
+                            let end = (start + csz).min(flen);
+                            let mut pos = start;
+                            while pos < end {
+                                let bend = (pos + 16).min(end);
+                                let bstates = bend - pos;
+                                batch.clear();
+                                if let Some(rules) = m.flat_rules.as_deref() {
+                                    for si in 0..bstates {
+                                        let cur = unsafe { *frontier.get_unchecked(pos + si) };
+                                        let b0 = batch.len();
+                                        for (ai, &(gm, gv, wk, ws, check_inv)) in rules.iter().enumerate() {
+                                            if cur.bitand(gm) == gv {
+                                                batch.push((cur.bitand(wk).bitor(ws), ai as u16, check_inv));
+                                            }
+                                        }
+                                        let cnt = batch.len() - b0;
+                                        if check_deadlock && cnt == 0 {
+                                            bad = true;
+                                            break 'chunks_c;
+                                        }
+                                        batch_ends[si] = batch.len();
+                                    }
+                                } else {
+                                    let fg = &m.fast_guards;
+                                    for si in 0..bstates {
+                                        let cur = unsafe { *frontier.get_unchecked(pos + si) };
+                                        let b0 = batch.len();
+                                        for ai in 0..n_acts {
+                                            let (gm, gv) = unsafe { *fg.get_unchecked(ai) };
+                                            if cur.bitand(gm) != gv {
+                                                continue;
+                                            }
+                                            let res = m.actions[ai].exec_root(cur, m.all_vars_mask, &mut act_locals, &mut |nxt| {
+                                                batch.push((nxt, ai as u16, has_invs));
+                                                Ok(())
+                                            });
+                                            if res.is_err() {
+                                                bad = true;
+                                                break 'chunks_c;
+                                            }
+                                        }
+                                        let cnt = batch.len() - b0;
+                                        if check_deadlock && cnt == 0 {
+                                            bad = true;
+                                            break 'chunks_c;
+                                        }
+                                        batch_ends[si] = batch.len();
+                                    }
+                                }
+
+                                let total_b = batch.len();
+                                my_gen += total_b as u64;
+                                let pf_init = PF.min(total_b);
+                                for k in 0..pf_init {
+                                    seen.prefetch(unsafe { batch.get_unchecked(k).0 });
+                                }
+                                let mut bi = 0usize;
+                                for si in 0..bstates {
+                                    let s_end = batch_ends[si];
+                                    let mut fresh = 0u32;
+                                    let mut ov_slot: Option<usize> = None;
+                                    while bi < s_end {
+                                        if bi + PF < total_b {
+                                            seen.prefetch(unsafe { batch.get_unchecked(bi + PF).0 });
+                                        }
+                                        let (nxt, ai, check_inv) = unsafe { *batch.get_unchecked(bi) };
+                                        bi += 1;
                                         if has_cons {
                                             match m.check_constraints(nxt, &mut inv_locals) {
                                                 Ok(true) => {}
                                                 Ok(false) => {
-                                                    if check_inv && !matches!(m.check_action_invs(ai, nxt, &mut inv_locals), Ok(true)) {
+                                                    if check_inv && !matches!(m.check_action_invs(ai as usize, nxt, &mut inv_locals), Ok(true)) {
                                                         bad = true;
-                                                        break 'states_br;
+                                                        break 'chunks_c;
                                                     }
                                                     continue;
                                                 }
                                                 Err(Bail) => {
                                                     bad = true;
-                                                    break 'states_br;
+                                                    break 'chunks_c;
                                                 }
                                             }
                                         }
-                                        if !seen.contains(nxt) && local_seen.insert(nxt) {
-                                            if check_inv && !matches!(m.check_action_invs(ai, nxt, &mut inv_locals), Ok(true)) {
-                                                bad = true;
-                                                break 'states_br;
-                                            }
-                                            cands.push(nxt);
-                                        }
-                                    }
-                                }
-                                if check_deadlock && !emitted_any {
-                                    bad = true;
-                                    break 'states_br;
-                                }
-                                counts.push((cands.len() - c0) as u32);
-                            }
-                        } else {
-                            'states: for &cur in &frontier[start..end] {
-                                let mut emitted_any = false;
-                                let c0 = cands.len();
-                                for ai in 0..n_acts {
-                                    let res = m.actions[ai].exec_root(cur, m.all_vars_mask, &mut act_locals, &mut |nxt| {
-                                        emitted_any = true;
-                                        chunk_gen += 1;
-                                        if has_cons {
-                                            if !m.check_constraints(nxt, &mut inv_locals)? {
-                                                // TLC checks invariants even on constraint-rejected states!
-                                                if has_invs && !m.check_action_invs(ai, nxt, &mut inv_locals)? {
-                                                    return Err(Bail);
+                                        match seen.insert_concurrent(nxt) {
+                                            ConcInsert::AlreadySeen => {}
+                                            ConcInsert::Inserted => {
+                                                if check_inv && !matches!(m.check_action_invs(ai as usize, nxt, &mut inv_locals), Ok(true)) {
+                                                    bad = true;
+                                                    break 'chunks_c;
                                                 }
-                                                return Ok(());
+                                                my_next.push(nxt);
+                                                my_inserted += 1;
+                                                fresh += 1;
+                                            }
+                                            ConcInsert::Full => {
+                                                if check_inv && !matches!(m.check_action_invs(ai as usize, nxt, &mut inv_locals), Ok(true)) {
+                                                    bad = true;
+                                                    break 'chunks_c;
+                                                }
+                                                let idx = *ov_slot.get_or_insert_with(|| {
+                                                    let idx = my_overflow_fresh.len();
+                                                    my_overflow_fresh.push(0);
+                                                    idx
+                                                });
+                                                my_overflow.push((nxt, idx));
                                             }
                                         }
-                                        if !seen.contains(nxt) && local_seen.insert(nxt) {
-                                            if has_invs && !m.check_action_invs(ai, nxt, &mut inv_locals)? {
-                                                return Err(Bail);
-                                            }
-                                            cands.push(nxt);
-                                        }
-                                        Ok(())
-                                    });
-                                    if res.is_err() {
-                                        bad = true;
-                                        break 'states;
+                                    }
+                                    if let Some(idx) = ov_slot {
+                                        my_overflow_fresh[idx] = fresh;
+                                    } else {
+                                        bump_outdeg(&mut my_outdeg, fresh);
                                     }
                                 }
-                                if check_deadlock && !emitted_any {
-                                    bad = true;
-                                    break 'states;
-                                }
-                                counts.push((cands.len() - c0) as u32);
+                                pos = bend;
                             }
                         }
 
                         if bad {
                             sh.failed.store(true, Ordering::Release);
-                            break;
+                        } else {
+                            let mut slot = sh.slots[wid].lock().unwrap();
+                            slot.gen = my_gen;
+                            slot.inserted = my_inserted;
+                            std::mem::swap(&mut slot.next_frontier, &mut my_next);
+                            std::mem::swap(&mut slot.outdeg, &mut my_outdeg);
+                            std::mem::swap(&mut slot.overflow, &mut my_overflow);
+                            std::mem::swap(&mut slot.overflow_fresh, &mut my_overflow_fresh);
                         }
-                        my_chunks.push(WorkerChunk { start, gen: chunk_gen, counts, cands });
+                        eb.wait();
+                    } else {
+                        // u128 fallback path (non-atomic SeenSet::Hash)
+                        let ls = local_seen.get_or_insert_with(|| PackedSet::<W>::with_capacity(1 << 11));
+                        if ls.len > 0 {
+                            if ls.keys.len() > (1 << 12) && ls.len * 8 < ls.keys.len() {
+                                *ls = PackedSet::<W>::with_capacity(1 << 11);
+                            } else {
+                                ls.keys.fill(W::EMPTY);
+                                ls.len = 0;
+                            }
+                        }
+                        my_chunks.clear();
+                        loop {
+                            if sh.failed.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let start = sh.next_chunk.fetch_add(1, Ordering::Relaxed).saturating_mul(csz);
+                            if start >= flen {
+                                break;
+                            }
+                            let end = (start + csz).min(flen);
+                            let mut counts = Vec::with_capacity(end - start);
+                            let mut cands = Vec::new();
+                            let mut chunk_gen = 0u64;
+                            let mut bad = false;
+
+                            if let Some(rules) = m.flat_rules.as_deref() {
+                                'states_br: for &cur in &frontier[start..end] {
+                                    let mut emitted_any = false;
+                                    let c0 = cands.len();
+                                    for (ai, &(gm, gv, wk, ws, check_inv)) in rules.iter().enumerate() {
+                                        if cur.bitand(gm) == gv {
+                                            emitted_any = true;
+                                            chunk_gen += 1;
+                                            let nxt = cur.bitand(wk).bitor(ws);
+                                            if has_cons {
+                                                match m.check_constraints(nxt, &mut inv_locals) {
+                                                    Ok(true) => {}
+                                                    Ok(false) => {
+                                                        if check_inv && !matches!(m.check_action_invs(ai, nxt, &mut inv_locals), Ok(true)) {
+                                                            bad = true;
+                                                            break 'states_br;
+                                                        }
+                                                        continue;
+                                                    }
+                                                    Err(Bail) => {
+                                                        bad = true;
+                                                        break 'states_br;
+                                                    }
+                                                }
+                                            }
+                                            if !seen.contains(nxt) && ls.insert(nxt) {
+                                                if check_inv && !matches!(m.check_action_invs(ai, nxt, &mut inv_locals), Ok(true)) {
+                                                    bad = true;
+                                                    break 'states_br;
+                                                }
+                                                cands.push(nxt);
+                                            }
+                                        }
+                                    }
+                                    if check_deadlock && !emitted_any {
+                                        bad = true;
+                                        break 'states_br;
+                                    }
+                                    counts.push((cands.len() - c0) as u32);
+                                }
+                            } else {
+                                let fg = &m.fast_guards;
+                                'states: for &cur in &frontier[start..end] {
+                                    let mut emitted_any = false;
+                                    let c0 = cands.len();
+                                    for ai in 0..n_acts {
+                                        let (gm, gv) = unsafe { *fg.get_unchecked(ai) };
+                                        if cur.bitand(gm) != gv {
+                                            continue;
+                                        }
+                                        let res = m.actions[ai].exec_root(cur, m.all_vars_mask, &mut act_locals, &mut |nxt| {
+                                            emitted_any = true;
+                                            chunk_gen += 1;
+                                            if has_cons {
+                                                if !m.check_constraints(nxt, &mut inv_locals)? {
+                                                    if has_invs && !m.check_action_invs(ai, nxt, &mut inv_locals)? {
+                                                        return Err(Bail);
+                                                    }
+                                                    return Ok(());
+                                                }
+                                            }
+                                            if !seen.contains(nxt) && ls.insert(nxt) {
+                                                if has_invs && !m.check_action_invs(ai, nxt, &mut inv_locals)? {
+                                                    return Err(Bail);
+                                                }
+                                                cands.push(nxt);
+                                            }
+                                            Ok(())
+                                        });
+                                        if res.is_err() {
+                                            bad = true;
+                                            break 'states;
+                                        }
+                                    }
+                                    if check_deadlock && !emitted_any {
+                                        bad = true;
+                                        break 'states;
+                                    }
+                                    counts.push((cands.len() - c0) as u32);
+                                }
+                            }
+
+                            if bad {
+                                sh.failed.store(true, Ordering::Release);
+                                break;
+                            }
+                            my_chunks.push(WorkerChunk { start, gen: chunk_gen, counts, cands });
+                        }
+                        if !sh.failed.load(Ordering::Relaxed) {
+                            let mut slot = sh.slots[wid].lock().unwrap();
+                            std::mem::swap(&mut slot.chunks, &mut my_chunks);
+                        }
+                        eb.wait();
                     }
-                    if !my_chunks.is_empty() && !sh.failed.load(Ordering::Relaxed) {
-                        sh.outputs.lock().unwrap().append(&mut my_chunks);
-                    }
-                    eb.wait();
                 }
             }));
         }
         Self { workers, shared, start_bar, end_bar, handles }
     }
 
-    fn expand_level(&mut self, frontier: &[W], seen: &SeenSet<W>) -> BR<Vec<WorkerChunk<W>>> {
+    fn expand_level_concurrent(
+        &mut self,
+        frontier: &[W],
+        seen: &mut SeenSet<W>,
+        next_frontier: &mut Vec<W>,
+        outdeg: &mut Vec<u64>,
+        generated: &mut u64,
+    ) -> BR<()> {
         let n = frontier.len();
-        let chunk = (n / (self.workers * 8)).clamp(64, 512);
+        seen.ensure_room_for_parallel(n);
+        let chunk = (n / (self.workers * 8)).clamp(128, 512);
         self.shared.failed.store(false, Ordering::Relaxed);
+        self.shared.concurrent_seen.store(true, Ordering::Relaxed);
         self.shared.next_chunk.store(0, Ordering::Relaxed);
         self.shared.chunk_size.store(chunk, Ordering::Relaxed);
         self.shared.frontier_ptr.store(frontier.as_ptr() as usize, Ordering::Relaxed);
         self.shared.frontier_len.store(n, Ordering::Relaxed);
         self.shared.seen_ptr.store(seen as *const SeenSet<W> as usize, Ordering::Relaxed);
-        self.shared.outputs.lock().unwrap().clear();
 
         self.start_bar.wait();
         self.end_bar.wait();
@@ -6012,7 +6590,66 @@ impl<W: PackedWord> ParPool<W> {
         if self.shared.failed.load(Ordering::Acquire) {
             return Err(Bail);
         }
-        let mut chunks = std::mem::take(&mut *self.shared.outputs.lock().unwrap());
+        let mut total_inserted = 0usize;
+        let mut has_overflow = false;
+        for sm in &self.shared.slots {
+            let slot = sm.lock().unwrap();
+            *generated += slot.gen;
+            total_inserted += slot.inserted;
+            next_frontier.extend_from_slice(&slot.next_frontier);
+            if slot.outdeg.len() > outdeg.len() {
+                outdeg.resize(slot.outdeg.len(), 0);
+            }
+            for (d, &c) in slot.outdeg.iter().enumerate() {
+                outdeg[d] += c;
+            }
+            if !slot.overflow.is_empty() {
+                has_overflow = true;
+            }
+        }
+        seen.add_len(total_inserted);
+        if has_overflow {
+            for sm in &self.shared.slots {
+                let mut slot = sm.lock().unwrap();
+                if slot.overflow.is_empty() {
+                    continue;
+                }
+                let mut ov_fresh = std::mem::take(&mut slot.overflow_fresh);
+                for (nxt, idx) in slot.overflow.drain(..) {
+                    if seen.insert(nxt) {
+                        next_frontier.push(nxt);
+                        ov_fresh[idx] += 1;
+                    }
+                }
+                for f in ov_fresh {
+                    bump_outdeg(outdeg, f);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn expand_level_chunks(&mut self, frontier: &[W], seen: &SeenSet<W>) -> BR<Vec<WorkerChunk<W>>> {
+        let n = frontier.len();
+        let chunk = (n / (self.workers * 8)).clamp(64, 512);
+        self.shared.failed.store(false, Ordering::Relaxed);
+        self.shared.concurrent_seen.store(false, Ordering::Relaxed);
+        self.shared.next_chunk.store(0, Ordering::Relaxed);
+        self.shared.chunk_size.store(chunk, Ordering::Relaxed);
+        self.shared.frontier_ptr.store(frontier.as_ptr() as usize, Ordering::Relaxed);
+        self.shared.frontier_len.store(n, Ordering::Relaxed);
+        self.shared.seen_ptr.store(seen as *const SeenSet<W> as usize, Ordering::Relaxed);
+
+        self.start_bar.wait();
+        self.end_bar.wait();
+
+        if self.shared.failed.load(Ordering::Acquire) {
+            return Err(Bail);
+        }
+        let mut chunks = Vec::new();
+        for sm in &self.shared.slots {
+            chunks.append(&mut sm.lock().unwrap().chunks);
+        }
         chunks.sort_unstable_by_key(|c| c.start);
         Ok(chunks)
     }
@@ -6032,14 +6669,23 @@ impl<W: PackedWord> Drop for ParPool<W> {
 fn run_bfs_safety<W: PackedWord>(m: Arc<CompiledModel<W>>, workers: usize) -> BR<BfsOutcome<W>> {
     let mut act_locals = [0u64; 16];
     let mut inv_locals = [0u64; 16];
-    let use_direct = m.total_bits <= 16;
+    let use_direct = m.total_bits <= 20;
     let mut seen: SeenSet<W> = if use_direct {
         SeenSet::Direct(DirectBitSet::new(m.total_bits))
     } else {
-        SeenSet::Hash(PackedSet::with_capacity(1 << 16))
+        #[cfg(not(target_arch = "wasm32"))]
+        if W::IS_U64 {
+            SeenSet::AtomicU64(AtomicU64Set::with_capacity(1 << 16))
+        } else {
+            SeenSet::Hash(PackedSet::with_capacity(1 << 16))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            SeenSet::Hash(PackedSet::with_capacity(1 << 16))
+        }
     };
 
-    let mut cur_frontier: Vec<W> = Vec::with_capacity(if use_direct { 1 << m.total_bits } else { 1024 });
+    let mut cur_frontier: Vec<W> = Vec::with_capacity(if use_direct { (1usize << m.total_bits).min(1 << 16) } else { 1024 });
     let mut next_frontier: Vec<W> = Vec::new();
     let mut generated = 0u64;
     let mut init_generated = 0u64;
@@ -6095,38 +6741,52 @@ fn run_bfs_safety<W: PackedWord>(m: Arc<CompiledModel<W>>, workers: usize) -> BR
     }
 
     // 2. Level-synchronous BFS
-    let mut outdeg: Vec<u32> = Vec::with_capacity(cur_frontier.len().max(1024));
+    let mut outdeg: Vec<u64> = Vec::with_capacity(64);
     let mut lvl = 1u32;
     let n_acts = m.actions.len();
     let check_deadlock = m.check_deadlock;
     let has_cons = m.has_constraints;
     let has_invs = m.has_invariants;
     #[cfg(not(target_arch = "wasm32"))]
+    let par_workers = workers.min(8);
+    #[cfg(not(target_arch = "wasm32"))]
     let mut pool: Option<ParPool<W>> = None;
+    let mut batch: Vec<(W, u16, bool)> = Vec::with_capacity(256);
+    let mut batch_ends: [usize; 16] = [0; 16];
+    const PF: usize = 12;
 
     while !cur_frontier.is_empty() {
         next_frontier.clear();
         #[cfg(not(target_arch = "wasm32"))]
         let ran_par = {
-            let est_work = cur_frontier.len().saturating_mul(n_acts);
-            let (min_front, par_threshold) = if pool.is_some() { (1_024, 25_000) } else { (2_048, 60_000) };
-            if workers > 1 && cur_frontier.len() >= min_front && est_work >= par_threshold {
-                let p = pool.get_or_insert_with(|| ParPool::new(workers, m.clone()));
-                let chunks = p.expand_level(&cur_frontier, &seen)?;
-                for ch in chunks {
-                    generated += ch.gen;
-                    let mut ci = 0usize;
-                    for cnt in ch.counts {
-                        let mut fresh = 0u32;
-                        for _ in 0..cnt {
-                            let nxt = ch.cands[ci];
-                            ci += 1;
-                            if seen.insert(nxt) {
-                                next_frontier.push(nxt);
-                                fresh += 1;
+            let fl = cur_frontier.len();
+            let est_work = fl.saturating_mul(n_acts);
+            let want_par = if pool.is_some() {
+                fl >= 512 && est_work >= 15_000
+            } else {
+                fl >= 2_048 && (est_work >= 85_000 || (n_acts == 1 && fl >= 32_768))
+            };
+            if par_workers > 1 && want_par {
+                let p = pool.get_or_insert_with(|| ParPool::new(par_workers, m.clone()));
+                if seen.supports_concurrent() {
+                    p.expand_level_concurrent(&cur_frontier, &mut seen, &mut next_frontier, &mut outdeg, &mut generated)?;
+                } else {
+                    let chunks = p.expand_level_chunks(&cur_frontier, &seen)?;
+                    for ch in chunks {
+                        generated += ch.gen;
+                        let mut ci = 0usize;
+                        for cnt in ch.counts {
+                            let mut fresh = 0u32;
+                            for _ in 0..cnt {
+                                let nxt = ch.cands[ci];
+                                ci += 1;
+                                if seen.insert(nxt) {
+                                    next_frontier.push(nxt);
+                                    fresh += 1;
+                                }
                             }
+                            bump_outdeg(&mut outdeg, fresh);
                         }
-                        outdeg.push(fresh);
                     }
                 }
                 true
@@ -6140,68 +6800,154 @@ fn run_bfs_safety<W: PackedWord>(m: Arc<CompiledModel<W>>, workers: usize) -> BR
             false
         };
         if !ran_par {
-            if let Some(rules) = m.flat_rules.as_deref() {
-                for &cur in &cur_frontier {
-                    let mut emitted_any = false;
-                    let mut fresh = 0u32;
-                    for (ai, &(gm, gv, wk, ws, check_inv)) in rules.iter().enumerate() {
-                        if cur.bitand(gm) == gv {
-                            emitted_any = true;
-                            generated += 1;
-                            let nxt = cur.bitand(wk).bitor(ws);
-                            if has_cons {
-                                if !m.check_constraints(nxt, &mut inv_locals)? {
+            if use_direct {
+                if let Some(rules) = m.flat_rules.as_deref() {
+                    for &cur in &cur_frontier {
+                        let mut emitted_any = false;
+                        let mut fresh = 0u32;
+                        for (ai, &(gm, gv, wk, ws, check_inv)) in rules.iter().enumerate() {
+                            if cur.bitand(gm) == gv {
+                                emitted_any = true;
+                                generated += 1;
+                                let nxt = cur.bitand(wk).bitor(ws);
+                                if has_cons {
+                                    if !m.check_constraints(nxt, &mut inv_locals)? {
+                                        if check_inv && !m.check_action_invs(ai, nxt, &mut inv_locals)? {
+                                            return Err(Bail);
+                                        }
+                                        continue;
+                                    }
+                                }
+                                if seen.insert(nxt) {
                                     if check_inv && !m.check_action_invs(ai, nxt, &mut inv_locals)? {
                                         return Err(Bail);
                                     }
-                                    continue;
+                                    next_frontier.push(nxt);
+                                    fresh += 1;
                                 }
-                            }
-                            if seen.insert(nxt) {
-                                if check_inv && !m.check_action_invs(ai, nxt, &mut inv_locals)? {
-                                    return Err(Bail);
-                                }
-                                next_frontier.push(nxt);
-                                fresh += 1;
                             }
                         }
+                        if check_deadlock && !emitted_any {
+                            return Err(Bail);
+                        }
+                        bump_outdeg(&mut outdeg, fresh);
                     }
-                    if check_deadlock && !emitted_any {
-                        return Err(Bail);
-                    }
-                    outdeg.push(fresh);
-                }
-            } else {
-                for &cur in &cur_frontier {
-                    let mut emitted_any = false;
-                    let mut fresh = 0u32;
-                    for ai in 0..n_acts {
-                        m.actions[ai].exec_root(cur, m.all_vars_mask, &mut act_locals, &mut |nxt| {
-                            emitted_any = true;
-                            generated += 1;
-                            if has_cons {
-                                if !m.check_constraints(nxt, &mut inv_locals)? {
+                } else {
+                    let fg = &m.fast_guards;
+                    for &cur in &cur_frontier {
+                        let mut emitted_any = false;
+                        let mut fresh = 0u32;
+                        for ai in 0..n_acts {
+                            let (gm, gv) = unsafe { *fg.get_unchecked(ai) };
+                            if cur.bitand(gm) != gv {
+                                continue;
+                            }
+                            m.actions[ai].exec_root(cur, m.all_vars_mask, &mut act_locals, &mut |nxt| {
+                                emitted_any = true;
+                                generated += 1;
+                                if has_cons {
+                                    if !m.check_constraints(nxt, &mut inv_locals)? {
+                                        if has_invs && !m.check_action_invs(ai, nxt, &mut inv_locals)? {
+                                            return Err(Bail);
+                                        }
+                                        return Ok(());
+                                    }
+                                }
+                                if seen.insert(nxt) {
                                     if has_invs && !m.check_action_invs(ai, nxt, &mut inv_locals)? {
                                         return Err(Bail);
                                     }
-                                    return Ok(());
+                                    next_frontier.push(nxt);
+                                    fresh += 1;
                                 }
+                                Ok(())
+                            })?;
+                        }
+                        if check_deadlock && !emitted_any {
+                            return Err(Bail);
+                        }
+                        bump_outdeg(&mut outdeg, fresh);
+                    }
+                }
+            } else {
+            let fl = cur_frontier.len();
+            let mut pos = 0usize;
+            while pos < fl {
+                let bend = (pos + 16).min(fl);
+                let bstates = bend - pos;
+                batch.clear();
+                if let Some(rules) = m.flat_rules.as_deref() {
+                    for si in 0..bstates {
+                        let cur = unsafe { *cur_frontier.get_unchecked(pos + si) };
+                        let b0 = batch.len();
+                        for (ai, &(gm, gv, wk, ws, check_inv)) in rules.iter().enumerate() {
+                            if cur.bitand(gm) == gv {
+                                batch.push((cur.bitand(wk).bitor(ws), ai as u16, check_inv));
                             }
-                            if seen.insert(nxt) {
-                                if has_invs && !m.check_action_invs(ai, nxt, &mut inv_locals)? {
+                        }
+                        if check_deadlock && batch.len() == b0 {
+                            return Err(Bail);
+                        }
+                        batch_ends[si] = batch.len();
+                    }
+                } else {
+                    let fg = &m.fast_guards;
+                    for si in 0..bstates {
+                        let cur = unsafe { *cur_frontier.get_unchecked(pos + si) };
+                        let b0 = batch.len();
+                        for ai in 0..n_acts {
+                            let (gm, gv) = unsafe { *fg.get_unchecked(ai) };
+                            if cur.bitand(gm) != gv {
+                                continue;
+                            }
+                            m.actions[ai].exec_root(cur, m.all_vars_mask, &mut act_locals, &mut |nxt| {
+                                batch.push((nxt, ai as u16, has_invs));
+                                Ok(())
+                            })?;
+                        }
+                        if check_deadlock && batch.len() == b0 {
+                            return Err(Bail);
+                        }
+                        batch_ends[si] = batch.len();
+                    }
+                }
+
+                let total_b = batch.len();
+                generated += total_b as u64;
+                let pf_init = PF.min(total_b);
+                for k in 0..pf_init {
+                    seen.prefetch(unsafe { batch.get_unchecked(k).0 });
+                }
+                let mut bi = 0usize;
+                for si in 0..bstates {
+                    let s_end = batch_ends[si];
+                    let mut fresh = 0u32;
+                    while bi < s_end {
+                        if bi + PF < total_b {
+                            seen.prefetch(unsafe { batch.get_unchecked(bi + PF).0 });
+                        }
+                        let (nxt, ai, check_inv) = unsafe { *batch.get_unchecked(bi) };
+                        bi += 1;
+                        if has_cons {
+                            if !m.check_constraints(nxt, &mut inv_locals)? {
+                                if check_inv && !m.check_action_invs(ai as usize, nxt, &mut inv_locals)? {
                                     return Err(Bail);
                                 }
-                                next_frontier.push(nxt);
-                                fresh += 1;
+                                continue;
                             }
-                            Ok(())
-                        })?;
+                        }
+                        if seen.insert(nxt) {
+                            if check_inv && !m.check_action_invs(ai as usize, nxt, &mut inv_locals)? {
+                                return Err(Bail);
+                            }
+                            next_frontier.push(nxt);
+                            fresh += 1;
+                        }
                     }
-                    if check_deadlock && !emitted_any {
-                        return Err(Bail);
-                    }
-                    outdeg.push(fresh);
+                    bump_outdeg(&mut outdeg, fresh);
                 }
+                pos = bend;
+            }
             }
         }
 
@@ -6229,7 +6975,7 @@ fn run_bfs_safety<W: PackedWord>(m: Arc<CompiledModel<W>>, workers: usize) -> BR
     })
 }
 
-fn run_bfs_graph<W: PackedWord>(m: &CompiledModel<W>) -> BR<BfsOutcome<W>> {
+fn run_bfs_graph<W: PackedWord>(m: &CompiledModel<W>, live_next: usize) -> BR<BfsOutcome<W>> {
     let mut act_locals = [0u64; 16];
     let mut inv_locals = [0u64; 16];
     let mut map = PackedMap::<W>::with_capacity(1 << 14);
@@ -6240,7 +6986,7 @@ fn run_bfs_graph<W: PackedWord>(m: &CompiledModel<W>) -> BR<BfsOutcome<W>> {
     let mut act: Vec<i32> = Vec::with_capacity(4096);
     let mut succ: Vec<Vec<u32>> = Vec::with_capacity(4096);
     let mut succ_act: Vec<Vec<u32>> = Vec::with_capacity(4096);
-    let mut outdeg: Vec<u32> = Vec::with_capacity(4096);
+    let mut outdeg: Vec<u64> = Vec::with_capacity(64);
 
     let mut generated = 0u64;
     let mut init_generated = 0u64;
@@ -6308,6 +7054,9 @@ fn run_bfs_graph<W: PackedWord>(m: &CompiledModel<W>) -> BR<BfsOutcome<W>> {
     let mut head = 0usize;
     while head < all_states.len() {
         let sid = head;
+        if sid == live_next {
+            return Err(Bail);
+        }
         head += 1;
         let cur = all_states[sid];
         let lvl = level[sid];
@@ -6351,7 +7100,11 @@ fn run_bfs_graph<W: PackedWord>(m: &CompiledModel<W>) -> BR<BfsOutcome<W>> {
         if check_deadlock && !emitted_any {
             return Err(Bail);
         }
-        outdeg.push(fresh);
+        let fi = fresh as usize;
+        if outdeg.len() <= fi {
+            outdeg.resize(fi + 1, 0);
+        }
+        outdeg[fi] += 1;
     }
 
     Ok(BfsOutcome {
@@ -6558,9 +7311,14 @@ fn compile_and_run<W: PackedWord>(checker: &mut Checker, mut layout: StateLayout
         .collect();
 
     let has_constraints = !constraints.is_empty();
+    if actions.len() > u16::MAX as usize {
+        return None;
+    }
+
     let has_invariants = !invariants.is_empty();
     let record_graph = checker.opts.record_graph;
     let workers = checker.opts.par.as_ref().map_or(1, |p| p.workers);
+    let live_next = checker.live_next;
 
     let flat_rules = if actions.iter().all(|a| matches!(a, BAction::BitRule { .. })) {
         Some(
@@ -6579,6 +7337,15 @@ fn compile_and_run<W: PackedWord>(checker: &mut Checker, mut layout: StateLayout
         None
     };
 
+    let fast_guards: Vec<(W, W)> = actions
+        .iter()
+        .map(|a| match a {
+            BAction::BitRule { guard_mask, guard_val, .. } => (*guard_mask, *guard_val),
+            BAction::Det { fast_mask, fast_val, .. } => (*fast_mask, *fast_val),
+            _ => (W::ZERO, W::ZERO),
+        })
+        .collect();
+
     let compiled = Arc::new(CompiledModel::<W> {
         total_bits: layout.total_bits,
         all_vars_mask,
@@ -6586,6 +7353,7 @@ fn compile_and_run<W: PackedWord>(checker: &mut Checker, mut layout: StateLayout
         init_states,
         init_plan,
         actions,
+        fast_guards,
         flat_rules,
         constraints,
         invariants,
@@ -6596,7 +7364,7 @@ fn compile_and_run<W: PackedWord>(checker: &mut Checker, mut layout: StateLayout
     });
 
     let outcome = match if record_graph {
-        run_bfs_graph(&compiled)
+        run_bfs_graph(&compiled, live_next)
     } else {
         run_bfs_safety(compiled, workers)
     } {
@@ -6628,7 +7396,13 @@ fn compile_and_run<W: PackedWord>(checker: &mut Checker, mut layout: StateLayout
         });
         checker.inits = outcome.inits;
         checker.parent = outcome.parent;
-        checker.level = outcome.level;
+        let mut level_first = Vec::new();
+        for (idx, &lv) in outcome.level.iter().enumerate() {
+            if lv as usize > level_first.len() {
+                level_first.push(idx as u32);
+            }
+        }
+        checker.level_first = level_first;
         checker.act = outcome.act;
         checker.succ = outcome.succ;
         checker.succ_act = outcome.succ_act;
@@ -6646,6 +7420,8 @@ fn compile_and_run<W: PackedWord>(checker: &mut Checker, mut layout: StateLayout
         loop_to: None,
         loop_action: None,
         live_branches: 0,
+        finite: false,
+        also: None,
         call_stack: None,
         code: None,
         generated: outcome.generated,
@@ -6661,16 +7437,24 @@ fn compile_and_run<W: PackedWord>(checker: &mut Checker, mut layout: StateLayout
     Some(res)
 }
 
-fn compute_outdegree(outdeg: &[u32]) -> Option<Outdegree> {
-    if outdeg.is_empty() {
+fn compute_outdegree(outdeg: &[u64]) -> Option<Outdegree> {
+    let n: u64 = outdeg.iter().sum();
+    if n == 0 {
         return None;
     }
-    let mut d = outdeg.to_vec();
-    d.sort_unstable();
-    let sum: u64 = d.iter().map(|x| *x as u64).sum();
-    let avg = (sum as f64 / d.len() as f64 + 0.5).floor() as u32;
-    let p = ((d.len() as f64 * 0.95).ceil() as usize).saturating_sub(1).min(d.len() - 1);
-    Some(Outdegree { min: d[0], avg, p95: d[p], max: d[d.len() - 1] })
+    let sum: u64 = outdeg.iter().enumerate().map(|(d, c)| d as u64 * c).sum();
+    let avg = (sum as f64 / n as f64 + 0.5).floor() as u32;
+    let p = ((n as f64 * 0.95).ceil() as u64).saturating_sub(1).min(n - 1);
+    let (mut seen, mut p95) = (0u64, 0u32);
+    for (d, c) in outdeg.iter().enumerate() {
+        seen += c;
+        if seen > p {
+            p95 = d as u32;
+            break;
+        }
+    }
+    let min = outdeg.iter().position(|c| *c > 0).unwrap_or(0) as u32;
+    Some(Outdegree { min, avg, p95, max: outdeg.len() as u32 - 1 })
 }
 
 fn pred_pure(p: &Pred) -> bool {
@@ -6683,14 +7467,15 @@ fn pred_pure(p: &Pred) -> bool {
 /// violation, deadlock, error, or out-of-domain bail so the generic `Checker` handles it.
 pub fn try_run(checker: &mut Checker, events: &mut dyn Events) -> Option<CheckResult> {
     // Respect diagnostic / differential testing switches
-    if classic_engine()
-        || !crate::compile::enabled()
+    if !crate::compile::enabled()
         || matches!(std::env::var("EVERYSTATE_BITPACK").as_deref(), Ok("off" | "0"))
-        || checker.ev.steps.enabled.get()
         || matches!(std::env::var("EVERYSTATE_STEP_CACHE").as_deref(), Ok("always"))
         || std::env::var_os("EVERYSTATE_EVAL_STATS").is_some()
         || std::env::var_os("EVERYSTATE_PAR_MIN").is_some()
         || std::env::var_os("EVERYSTATE_PAR_DEBUG").is_some()
+        || checker.ext.is_some()
+        || checker.onfly.is_some()
+        || checker.live_next <= 64
     {
         return None;
     }
@@ -7716,6 +8501,34 @@ mod tests {
             "---- MODULE ProbeErrInDomain ----\nEXTENDS Integers\nVARIABLE x\nTypeOK == x \\in 0..2\nInit == x = 0\nNext == IF x < 2 THEN x' = x + 1 ELSE UNCHANGED x\nInv == (x < 2) \\/ ((1 \\div 0 = 1) \\in BOOLEAN)\n====\n",
             "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n",
             76,
+        );
+        // 10. Speculative TypeOK hint when `.cfg` omits `TypeOK` (reachability check)
+        assert_parity(
+            "ProbeSpeculativeTypeOkValid",
+            "---- MODULE ProbeSpeculativeTypeOkValid ----\nEXTENDS Integers\nVARIABLES x, f\nTypeOK == x \\in 0..3 /\\ f \\in [1..2 -> {\"a\", \"b\"}]\nInit == x = 0 /\\ f = [i \\in 1..2 |-> \"a\"]\nNext == IF x < 3 THEN x' = x + 1 /\\ f' = [f EXCEPT ![1] = \"b\"] ELSE UNCHANGED <<x, f>>\n====\n",
+            "INIT Init\nNEXT Next\n",
+            0,
+        );
+        // 11. Speculative TypeOK overflow: `.cfg` omits `TypeOK` and `Next` exceeds TypeOK -> MUST bail cleanly and match TLC!
+        assert_parity(
+            "ProbeSpeculativeTypeOkOverflow",
+            "---- MODULE ProbeSpeculativeTypeOkOverflow ----\nEXTENDS Integers\nVARIABLE x\nTypeOK == x \\in 0..3\nInit == x = 0\nNext == IF x < 5 THEN x' = x + 1 ELSE UNCHANGED x\n====\n",
+            "INIT Init\nNEXT Next\n",
+            0,
+        );
+        // 12. Sequence element domain via `\A i \in 1..Len(q) : q[i] \in S`
+        assert_parity(
+            "ProbeForallSeqDom",
+            "---- MODULE ProbeForallSeqDom ----\nEXTENDS Integers, Sequences\nVARIABLE q\nTypeOK == Len(q) <= 3 /\\ \\A i \\in 1..Len(q) : q[i] \\in {\"a\", \"b\"}\nInit == q = <<>>\nNext == (Len(q) < 3 /\\ \\E x \\in {\"a\", \"b\"} : q' = Append(q, x)) \\/ (q # <<>> /\\ q' = Tail(q))\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+            0,
+        );
+        // 13. Sequence element overflow with unchecked TypeOK -> MUST bail cleanly and match TLC!
+        assert_parity(
+            "ProbeForallSeqOverflow",
+            "---- MODULE ProbeForallSeqOverflow ----\nEXTENDS Integers, Sequences\nVARIABLE q\nTypeOK == Len(q) <= 2 /\\ \\A i \\in 1..Len(q) : q[i] \\in 0..1\nInit == q = <<>>\nNext == IF Len(q) < 3 THEN q' = Append(q, Len(q)) ELSE UNCHANGED q\n====\n",
+            "INIT Init\nNEXT Next\n",
+            0,
         );
     }
 }

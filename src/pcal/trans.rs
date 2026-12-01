@@ -1045,7 +1045,7 @@ fn run_inner(ctx: &mut Ctx, args: &[String], host: &HostRef) -> i32 {
     STATUS_EXIT_WITHOUT_ERROR
 }
 
-/// `fasttlc pcal --check File...` (not an option of the Java translator): reports, in the
+/// `everystate pcal --check File...` (not an option of the Java translator): reports, in the
 /// words of SANY, whether the algorithm or the translation of each module changed since it was
 /// translated, without translating anything.  Exit status 1 if one did.
 fn run_check(files: &[String], host: &HostRef) -> i32 {

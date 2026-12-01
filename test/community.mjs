@@ -19,7 +19,7 @@ function run(cwd, spec) {
   else { fail++; console.log(`FAIL ${spec} (exit ${r.status})\n` + out.split('\n').filter(l => !/^(Parsing|Semantic|TLC2|Running|Starting|Computing)/.test(l)).slice(0, 12).map(l => '       ' + l).join('\n')); }
 }
 for (const d of ['io', 'json']) fs.mkdirSync(path.join(here, 'build', d), { recursive: true });
-for (const spec of ['SequencesExtFixture', 'FoldsFixture', 'MiscFixture', 'GraphsFixture', 'UndirectedGraphsFixture', 'JsonFixture', 'IOFixture', 'IOExecFixture']) run(here, spec);
+for (const spec of ['SequencesExtFixture', 'FoldsFixture', 'MiscFixture', 'GraphsFixture', 'UndirectedGraphsFixture', 'JsonFixture', 'IOFixture', 'IOExecFixture', 'SVGFixture']) run(here, spec);
 const official = path.join(here, 'official', 'tests');
 const work = path.join(here, 'build', 'official');
 fs.rmSync(work, { recursive: true, force: true });

@@ -1,0 +1,31 @@
+# TLC's test models (tlaplus/tlaplus, tlatools/org.lamport.tlatools/test-model) on which everystate does
+# not give TLC's result, as scripts/gates/diff-tlc.mjs reports them: "VERDICT path/to/Model.cfg".
+# `npm run gates` fails when the list it gets differs from this one in either direction. CONFORMANCE.md
+# says why each of these differs.
+# pcal/Detlefs passes in about 40 s on the machine of BENCHMARK.md, against the limit of 60 s.
+#
+#   KIND     a different kind of result        COUNT  different state counts
+#   NAME     a different property or error     TRACE  a counterexample of different length
+#   TIMEOUT  everystate did not finish in 60 s
+#
+KIND    EmptySetEqAssume.cfg
+COUNT   Github648.cfg
+KIND    InitialLivenessEvaluationError.cfg
+KIND    KSubsetAssume.cfg
+KIND    NormalizationAssume.cfg
+KIND    NormalizationLiveness.cfg
+KIND    NormalizationTLCSet.cfg
+COUNT   RandomElement.cfg
+COUNT   RandomElementXandY.cfg
+COUNT   RandomSubsetNext.cfg
+COUNT   UnicodeFunctionFingerprint.cfg
+COUNT   UnicodeRecordFingerprint.cfg
+COUNT   UnicodeStringFingerprint.cfg
+KIND    UserModuleOverride.cfg
+KIND    ValueSemanticsAssume.cfg
+COUNT   examples/SpanningTree/SpanTreeRandom.cfg
+KIND    suite/test212.cfg
+KIND    suite/test213.cfg
+KIND    suite/test214.cfg
+KIND    suite/test217.cfg
+PASS|TIMEOUT pcal/Detlefs.cfg

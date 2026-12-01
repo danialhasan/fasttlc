@@ -44,7 +44,7 @@ function graph(name: string) {
   const label = new Map<string, string>(), inits = new Set<string>(), edges = new Set<string>();
   for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
     let m;
-    if ((m = /^(-?\d+) -> (-?\d+) \[label="(.*)",color=/.exec(line))) edges.add(`${m[1]}>${m[2]}>${m[3]}`);
+    if ((m = /^(-?\d+) -> (-?\d+) \[label="(.*)",color=/.exec(line))) edges.add(`${m[1]}>${m[2]}>${m[3].replace(/\(.*\)$/, '')}`); // the label is `Action(args)`; a JSON trace names the action alone
     else if ((m = /^(-?\d+) \[label="(.*)"(,style = filled)?\];?$/.exec(line))) {
       label.set(unesc(m[2]), m[1]);
       if (m[3]) inits.add(m[1]);
@@ -302,4 +302,23 @@ test('the WebAssembly build makes the same random choices as the native binary',
     assert.deepEqual([wasm.status, wasm.traces, wasm.generated, wasm.depth], [native.status, native.traces, native.generated, native.depth]);
     assert.deepEqual(wasm.trace!.map(t => t.action?.name ?? null), native.trace!.map(t => t.action));
   }
+});
+
+// Issue 61: TLCDefer(expr) evaluates nothing itself. The simulator runs the expression last deferred for
+// the successor it chooses, once per step; breadth-first search runs none (TLC's results for these specs).
+test('TLCDefer runs for the chosen successor only, and never in breadth-first search', () => {
+  const body = (next: string, extra = '') => `EXTENDS Naturals, Sequences, TLC, TLCExt\nVARIABLE x\nASSUME TLCSet(1, 0) /\\ TLCSet(2, <<>>)\nInit == x = 0\nNext == ${next}\n${extra}\nPost == PrintT(<<"deferred", TLCGet(1), TLCGet(2)>>)`;
+  const model = 'INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE';
+  const deferred = (name: string, ...flags: string[]) => /<<"deferred", (\d+), (<<.*>>)>>/.exec(run([...flags, name]).out)!.slice(1);
+  const sim = ['-simulate', 'num=1', '-depth', '4', '-seed', '1'];
+  // five successors a step, of which one is chosen: one count a step (0.4.4 counted all twenty)
+  spec('DeferAction', body("x' \\in 1..5 /\\ TLCDefer(TLCSet(1, TLCGet(1) + 1))"), model, 'POSTCONDITION Post');
+  assert.deepEqual(deferred('DeferAction', ...sim), ['4', '<<>>']);
+  // deferred by a state constraint: once per chosen state, at the level of that state
+  spec('DeferConstraint', body("x' \\in 1..5", 'Con == TLCDefer(TLCSet(2, Append(TLCGet(2), <<x, TLCGet("level")>>)))'), model, 'CONSTRAINT Con\nPOSTCONDITION Post');
+  assert.match(deferred('DeferConstraint', ...sim)[1], /^<<<<\d, 2>>, <<\d, 3>>, <<\d, 4>>, <<\d, 5>>>>$/);
+  // breadth-first search: nothing runs, also when TLCDefer comes before the next state is known
+  spec('DeferBfs', body("TLCDefer(TLCSet(2, Append(TLCGet(2), x'))) /\\ x' \\in 1..5"), model, 'POSTCONDITION Post');
+  assert.deepEqual(deferred('DeferBfs'), ['0', '<<>>']);
+  assert.deepEqual([check('DeferBfs').generated, check('DeferBfs').distinct], [31, 6]);
 });

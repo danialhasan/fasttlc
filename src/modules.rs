@@ -161,6 +161,8 @@ pub struct Loader {
     loading: HashSet<Name>,
     pub globals: OrdMap,
     extra_sources: HashMap<String, String>,
+    /// name resolution: the identifiers bound and the labels met since the enclosing definition or label
+    lab: (Vec<Name>, Vec<Name>),
 }
 
 fn sem_err<T>(msg: String, loc: Option<Loc>, module: Name) -> R<T> {
@@ -173,7 +175,7 @@ fn contains_ptr<T>(v: &[&'static T], x: &'static T) -> bool {
 
 impl Loader {
     pub fn new(resolve_source: SourceResolver, builtins: HashMap<Name, Rc<ModuleInfo>>) -> Loader {
-        Loader { modules: HashMap::new(), builtins, resolve_source, load_order: vec![], loading: HashSet::new(), globals: OrdMap::default(), extra_sources: HashMap::new() }
+        Loader { modules: HashMap::new(), builtins, resolve_source, load_order: vec![], loading: HashSet::new(), globals: OrdMap::default(), extra_sources: HashMap::new(), lab: Default::default() }
     }
 
     fn scan_extra_modules(&mut self, src: &str) {
@@ -433,6 +435,7 @@ impl Loader {
         for d in info.own_defs.clone() {
             let mut scope: Scope = d.params.iter().map(|p| (p.name, false, None)).collect();
             let body = d.body.get().unwrap();
+            self.lab = Default::default();
             if let Err(e) = self.resolve(body, &mut scope, &info) {
                 // Theorems may mention things we do not model (proof-only constructs); ignore them.
                 if !matches!(*e, Fail::Tla(_)) || !contains_ptr(&theorem_defs, d) {
@@ -443,11 +446,13 @@ impl Loader {
         }
         for a in info.assumes.clone() {
             if a.module == me {
+                self.lab = Default::default();
                 self.resolve(a.e, &mut vec![], &info)?;
             }
         }
         for (u, substs) in resolve_later {
             let mut scope: Scope = u.params.iter().map(|p| (p.name, false, None)).collect();
+            self.lab = Default::default();
             for s in substs.iter() {
                 if matches!(s.e.e, E::App { .. }) {
                     s.e.op_arg.set(true);
@@ -473,6 +478,27 @@ impl Loader {
     fn resolve(&mut self, n: N, scope: &mut Scope, m: &ModuleInfo) -> R<()> {
         n.module.set(m.name);
         let mark = scope.len();
+        // a label names the identifiers bound since the enclosing definition or label (SANY checks this where the
+        // label is, so that a selector can supply all of them)
+        let mut outer = None;
+        for w in &n.wraps {
+            if let Wrap::Label(x, ps) = w {
+                let bad = if self.lab.1.contains(x) {
+                    Some(format!("Duplicate label `{}'.", x))
+                } else if let Some(p) = ps.iter().find(|p| !self.lab.0.contains(p)) {
+                    Some(format!("Illegal parameter {} of label `{}'.", p, x))
+                } else {
+                    self.lab.0.iter().find(|b| !ps.contains(b)).map(|b| format!("Label {} must contain formal parameter `{}'.", x, b))
+                };
+                if let Some(msg) = bad {
+                    return sem_err(msg, Some(n.loc), m.name.unwrap());
+                }
+                self.lab.1.push(*x);
+                let o = std::mem::take(&mut self.lab);
+                outer.get_or_insert(o);
+            }
+        }
+        let lmark = self.lab.0.len();
         fn push_bound(scope: &mut Scope, b: &Bound) {
             if let Some(ns) = &b.names {
                 scope.extend(ns.iter().map(|x| (*x, false, None)));
@@ -483,35 +509,63 @@ impl Loader {
         match &n.e {
             E::Num(_) | E::Str(..) | E::Bool(_) | E::At | E::StepRef | E::AssumeProve => {}
             E::App { name: nm, args, sel, r, .. } => {
+                let l = n.loc;
+                let me = m.name.unwrap();
                 if let Some(e) = scope.iter_mut().rev().find(|e| e.0 == *nm) {
+                    if sel.as_ref().map_or(false, |s| s.iter().any(|p| !matches!(p.k, SelK::Name(_)))) {
+                        return sem_err(format!("Cannot take subexpression of `{}'.", nm), Some(l), me);
+                    }
                     e.1 = true;
                     r.set(Res::Local);
                     if e.2.is_some() {
                         n.ld.set(e.2);
                     }
                 } else {
-                    let sym = match m.syms.get(*nm).or_else(|| self.globals.get(*nm)) {
-                        Some(s) => s,
-                        None => return sem_err(format!("Unknown operator: `{}'.", nm), Some(n.loc), m.name.unwrap()),
+                    // the shortest prefix A!B that is a symbol; what follows it selects a subexpression
+                    let find = |x: Name| m.syms.get(x).or_else(|| self.globals.get(x));
+                    let mut found = (find(*nm), &[][..], args.len());
+                    if let Some(parts) = sel {
+                        let mut pre = String::new();
+                        let mut given = 0;
+                        for (i, p) in parts.iter().enumerate() {
+                            let SelK::Name(x) = p.k else { break };
+                            pre = if i == 0 { x.to_string() } else { format!("{}!{}", pre, x) };
+                            given += p.nargs;
+                            if let Some(s) = find(name(&pre)) {
+                                found = (Some(s), &parts[i + 1..], given);
+                                break;
+                            }
+                        }
+                    }
+                    let (sym, rest, given) = match found {
+                        (Some(s), rest, given) => (s, rest, given),
+                        _ => return sem_err(format!("Unknown operator: `{}'.", nm), Some(l), me),
                     };
-                    let want = match sym {
+                    let (want, base) = match sym {
                         Sym::Decl(d) => {
                             r.set(Res::Decl(d));
-                            if d.is_var { 0 } else { d.arity }
+                            (if d.is_var { 0 } else { d.arity }, None)
                         }
                         Sym::Def(d) => {
                             r.set(Res::Def(d));
-                            d.resolved().params.len()
+                            (d.resolved().params.len(), Some(d))
                         }
                     };
                     // arity check (a bare operator name is fine where an operator argument is expected)
-                    if sel.is_none() && args.len() != want && !(args.is_empty() && n.op_arg.get()) {
-                        let l = n.loc;
+                    let exact = !(args.is_empty() && n.op_arg.get());
+                    if given != want && exact {
                         return sem_err(
-                            format!("line {}, col {} to line {}, col {} of module {}\n\nThe operator {} requires {} arguments.", l[0], l[1], l[2], l[3], m.name.unwrap(), nm, want),
-                            Some(n.loc),
-                            m.name.unwrap(),
+                            format!("line {}, col {} to line {}, col {} of module {}\n\nThe operator {} requires {} arguments.", l[0], l[1], l[2], l[3], me, nm, want),
+                            Some(l),
+                            me,
                         );
+                    }
+                    if !rest.is_empty() {
+                        let full = name(&sel_text(sel.as_ref().unwrap()));
+                        match base.map_or_else(|| Err(format!("Cannot take subexpression of `{}'.", nm)), |d| sub_def(full, d, rest, exact)) {
+                            Ok(d) => r.set(Res::Def(d)),
+                            Err(e) => return sem_err(format!("line {}, col {} to line {}, col {} of module {}\n\n{}", l[0], l[1], l[2], l[3], me, e), Some(l), me),
+                        }
                     }
                 }
                 for a in args {
@@ -522,21 +576,13 @@ impl Loader {
                     }
                     self.resolve(a, scope, m)?;
                 }
-                if let Some(sel) = sel {
-                    for s in sel {
-                        if let Sel::Args(a) = s {
-                            for x in a {
-                                self.resolve(x, scope, m)?;
-                            }
-                        }
-                    }
-                }
             }
             E::Quant { bounds, body, .. } => {
                 self.resolve_bounds(bounds, scope, m)?;
                 for b in bounds {
                     push_bound(scope, b);
                 }
+                self.lab.0.extend(scope[mark..].iter().map(|e| e.0));
                 self.resolve(body, scope, m)?;
             }
             E::SetMap { e, bounds } => {
@@ -544,6 +590,7 @@ impl Loader {
                 for b in bounds {
                     push_bound(scope, b);
                 }
+                self.lab.0.extend(scope[mark..].iter().map(|e| e.0));
                 self.resolve(e, scope, m)?;
             }
             E::FnDef { bounds, body, recname, is_rec } => {
@@ -551,6 +598,7 @@ impl Loader {
                 for b in bounds {
                     push_bound(scope, b);
                 }
+                self.lab.0.extend(scope[mark..].iter().map(|e| e.0));
                 if let Some(rn) = recname {
                     scope.push((*rn, false, Some(LocalDef::Fn)));
                 }
@@ -566,6 +614,7 @@ impl Loader {
                     self.resolve(s, scope, m)?;
                 }
                 push_bound(scope, bound);
+                self.lab.0.extend(scope[mark..].iter().map(|e| e.0));
                 self.resolve(body, scope, m)?;
             }
             E::SetFilter { bound, pred } => {
@@ -573,19 +622,22 @@ impl Loader {
                     self.resolve(s, scope, m)?;
                 }
                 push_bound(scope, bound);
+                self.lab.0.extend(scope[mark..].iter().map(|e| e.0));
                 self.resolve(pred, scope, m)?;
             }
             E::TQuant { names, body } => {
                 scope.extend(names.iter().map(|x| (*x, false, None)));
+                self.lab.0.extend(scope[mark..].iter().map(|e| e.0));
                 self.resolve(body, scope, m)?;
             }
             E::Lambda { params, body } => {
                 scope.extend(params.iter().map(|p| (p.name, false, None)));
+                self.lab.0.extend(scope[mark..].iter().map(|e| e.0));
                 self.resolve(body, scope, m)?;
             }
             E::Let { defs, body } => {
                 let mut names: Vec<Name> = vec![];
-                for d in defs {
+                for d in defs.iter() {
                     match d {
                         LetDef::Def(d) => names.push(d.name),
                         LetDef::Inst(d) => {
@@ -622,7 +674,7 @@ impl Loader {
                 }
                 let let_start = scope.len();
                 scope.extend(names.iter().map(|x| (*x, false, None)));
-                for d in defs {
+                for d in defs.iter() {
                     if let LetDef::Def(d) = d {
                         if d.params.is_empty() {
                             if let Some(e) = scope[let_start..].iter_mut().rev().find(|e| e.0 == d.name) {
@@ -632,7 +684,7 @@ impl Loader {
                     }
                 }
                 let s = scope.len();
-                for d in defs {
+                for d in defs.iter() {
                     match d {
                         LetDef::Inst(d) => {
                             scope.extend(d.params.iter().map(|p| (p.name, false, None)));
@@ -646,7 +698,9 @@ impl Loader {
                         }
                         LetDef::Def(d) => {
                             scope.extend(d.params.iter().map(|p| (p.name, false, None)));
+                            let o = std::mem::take(&mut self.lab);
                             self.resolve(&d.body, scope, m)?;
+                            self.lab = o;
                             // keep `used` marks of outer names; drop the parameter frame
                             scope.truncate(s);
                         }
@@ -691,8 +745,222 @@ impl Loader {
             }
         }
         scope.truncate(mark);
+        match outer {
+            Some(o) => self.lab = o,
+            None => self.lab.0.truncate(lmark),
+        }
         Ok(())
     }
+}
+
+// ---- labels and subexpression selectors (TLA+ version 2; SANY's Generator.selectorToNode) ----
+
+fn sel_text(parts: &[Sel]) -> String {
+    let part = |p: &Sel| match p.k {
+        SelK::Name(x) => x.to_string(),
+        SelK::Num(k) => k.to_string(),
+        SelK::Left => "<<".into(),
+        SelK::Right => ">>".into(),
+        SelK::At => "@".into(),
+        SelK::Colon => ":".into(),
+        SelK::Args => "(...)".into(),
+    };
+    parts.iter().map(part).collect::<Vec<_>>().join("!")
+}
+
+/// The label `x` of the expression at `at` (a node and how many of its `wraps` are behind us): labels inside another
+/// label or inside a LET definition belong to that one. The LETs passed on the way are added to `lets`.
+fn find_label(at: (N, usize), x: Name, lets: &mut Vec<&'static [LetDef]>) -> Option<(N, usize)> {
+    let (n, depth) = at;
+    for (i, w) in n.wraps.iter().enumerate().skip(depth) {
+        if let Wrap::Label(l, _) = w {
+            return if *l == x { Some((n, i + 1)) } else { None };
+        }
+    }
+    if let E::Let { defs, body } = &n.e {
+        lets.push(defs);
+        let r = find_label((body, 0), x, lets);
+        if r.is_none() {
+            lets.pop();
+        }
+        return r;
+    }
+    let mut r = None;
+    for_children(n, &mut |c| {
+        if r.is_none() {
+            r = find_label((c, 0), x, lets);
+        }
+    });
+    r
+}
+
+/// The definition that `d!parts` denotes: its parameters are those of `d`, then the identifiers bound on the way to
+/// the subexpression (label parameters, `!(args)`, `!@`), then those of a LET definition named last; its body is the
+/// subexpression inside the LETs it is in. With `exact`, every part must come with the arguments it binds.
+fn sub_def(full: Name, d: &'static Def, parts: &'static [Sel], exact: bool) -> Result<&'static Def, String> {
+    if let Some(inst) = &d.inst {
+        let o = sub_def(full, inst.orig, parts, exact)?;
+        let mut def = Def::new(full, [&d.params[..inst.nparams], &o.params[..]].concat(), None, d.module, true, d.loc);
+        def.inst = Some(Inst { orig: o, substs: inst.substs.clone(), nparams: inst.nparams, env_cache: RefCell::new(None) });
+        return Ok(leak(def));
+    }
+    let Some(body) = d.body.get() else { return Err(format!("Cannot take subexpression of `{}'.", d.name)) };
+    #[derive(PartialEq)]
+    enum Prev {
+        Def,
+        Label,
+        Sub,
+    }
+    let text = |p: &Sel| sel_text(std::slice::from_ref(p));
+    // SANY's ArgNum: which of `arity` operands the selector names
+    let arg = |p: &Sel, arity: usize| match p.k {
+        SelK::Num(k) if k >= 1 && k as usize <= arity => Ok(k as usize - 1),
+        SelK::Left if arity > 0 => Ok(0),
+        SelK::Right if arity == 2 => Ok(1),
+        _ => Err(format!("Nonexistent operand specified by `{}'.", text(p))),
+    };
+    let binds = |p: &Sel, names: &[Name], params: &mut Vec<Param>| {
+        if exact && p.nargs != names.len() {
+            return Err(format!("`{}' used with {} argument(s) where {} identifier(s) are bound.", text(p), p.nargs, names.len()));
+        }
+        params.extend(names.iter().map(|x| Param { name: *x, arity: 0 }));
+        Ok(())
+    };
+    let unsupported = |what: &str| Err(format!("Subexpression selectors are not supported for {}.", what));
+    let mut params = d.params.clone();
+    let mut lets: Vec<&'static [LetDef]> = vec![];
+    let mut cur: (N, usize) = (body, 0);
+    let mut prev = Prev::Def;
+    let mut i = 0;
+    while i < parts.len() {
+        let p = &parts[i];
+        let (n, mut depth) = cur;
+        i += 1;
+        match p.k {
+            SelK::Name(x) if prev != Prev::Sub => {
+                cur = find_label(cur, x, &mut lets).ok_or_else(|| format!("Cannot find label `{}'.", x))?;
+                if let Wrap::Label(_, ps) = &cur.0.wraps[cur.1 - 1] {
+                    binds(p, ps, &mut params)?;
+                }
+                prev = Prev::Label;
+                continue;
+            }
+            SelK::Name(x) => {
+                let defs = match &n.e {
+                    E::Let { defs, .. } if !n.wraps[depth..].iter().any(|w| matches!(w, Wrap::Bullet)) => *defs,
+                    _ => return Err("A name selector here must be from a LET clause.".into()),
+                };
+                let ld = defs.iter().find_map(|ld| match ld {
+                    LetDef::Def(ld) if ld.name == x => Some(ld),
+                    _ => None,
+                });
+                let Some(ld) = ld else { return Err(format!("Unknown operator: `{}'.", x)) };
+                if exact && p.nargs != ld.params.len() {
+                    return Err(format!("The operator {} requires {} arguments.", x, ld.params.len()));
+                }
+                lets.push(defs);
+                params.extend(ld.params.iter().cloned());
+                cur = (&ld.body, 0);
+                prev = Prev::Def;
+                continue;
+            }
+            SelK::Colon => {
+                let named_next = matches!(parts.get(i), Some(Sel { k: SelK::Name(_), .. }));
+                if prev == Prev::Sub || !(named_next || (i == parts.len() && prev == Prev::Def)) {
+                    return Err("`!:' can be used only after a name and either at the end after an operator name or before an operator name.".into());
+                }
+                prev = Prev::Sub;
+                continue;
+            }
+            _ => {}
+        }
+        prev = Prev::Sub;
+        while let Some(Wrap::Label(..)) = n.wraps.get(depth) {
+            depth += 1;
+        }
+        if depth < n.wraps.len() {
+            // a junction list with one item
+            arg(p, 1)?;
+            cur = (n, depth + 1);
+            continue;
+        }
+        let binder = matches!(p.k, SelK::Args | SelK::At);
+        // quantifier-like constructs: `!(args)` and `!@` go to the body, a number to the set of a bound
+        let bounds = |bs: &'static [Bound], body: N, params: &mut Vec<Param>| -> Result<N, String> {
+            if binder {
+                let names: Vec<Name> = bs.iter().flat_map(|b| b.names.iter().chain(b.tuple.iter()).flatten().copied()).collect();
+                binds(p, &names, params)?;
+                return Ok(body);
+            }
+            let sets: Vec<N> = bs.iter().filter_map(|b| b.set.as_deref()).collect();
+            Ok(sets[arg(p, sets.len())?])
+        };
+        let next: N = match &n.e {
+            E::Let { defs, body } => {
+                if arg(p, 1).is_err() {
+                    return Err("A LET/IN expression has only one operand.".into());
+                }
+                lets.push(defs);
+                body
+            }
+            E::Op(K::And | K::Or, a) if a.len() > 2 && !n.junction => match arg(p, 2)? {
+                // a /\ b /\ c is (a /\ b) /\ c, kept here as one node
+                0 => return unsupported("the left operand of a chain of infix /\\ or \\/"),
+                _ => &a[a.len() - 1],
+            },
+            E::App { args: a, .. } | E::Op(_, a) => &a[arg(p, a.len())?],
+            E::FnApp { f, args } => match arg(p, 2)? {
+                0 => f,
+                _ if args.len() == 1 => &args[0],
+                _ => return unsupported("the argument of a function applied to several arguments"),
+            },
+            E::Dot { e, field } => match arg(p, 2)? {
+                0 => e,
+                _ => leak(Node::new(n.loc, E::Str(str_of(*field), Cell::new(Some(*field))))),
+            },
+            E::Rec(fs, _) | E::RecSet(fs) => &fs[arg(p, fs.len())?].1,
+            E::Except { base, updates } => match arg(p, 1 + updates.len())? {
+                0 => base,
+                _ => return Err("Selecting subexpression of an EXCEPT not yet implemented.".into()),
+            },
+            E::Case { arms, other } => {
+                let Some(p2) = parts.get(i) else { return Err("Subexpression of CASE must have form !i!j.".into()) };
+                i += 1;
+                let k = arg(p, arms.len() + other.is_some() as usize)?;
+                let which = arg(p2, 2).map_err(|_| "Second selector for CASE subexpression must specify one of two operands.".to_string())?;
+                match (arms.get(k), which, other) {
+                    (Some(a), 0, _) => &a.0,
+                    (Some(a), _, _) => &a.1,
+                    (None, 1, Some(o)) => o,
+                    _ => return Err("Selecting OTHER in a CASE statement.".into()),
+                }
+            }
+            E::FnDef { is_rec, .. } if binder && is_rec.get() => return unsupported("the body of a recursive function definition"),
+            E::Quant { bounds: bs, body, .. } | E::SetMap { e: body, bounds: bs } | E::FnDef { bounds: bs, body, .. } => bounds(bs, body, &mut params)?,
+            E::Choose { bound, body } | E::SetFilter { bound, pred: body } => bounds(std::slice::from_ref(bound), body, &mut params)?,
+            E::TQuant { names, body } if binder => {
+                binds(p, names, &mut params)?;
+                body
+            }
+            E::Lambda { params: ps, body } if binder => {
+                binds(p, &ps.iter().map(|x| x.name).collect::<Vec<_>>(), &mut params)?;
+                body
+            }
+            E::TQuant { .. } | E::Lambda { .. } => return Err(arg(p, 0).unwrap_err()),
+            _ => return Err("Selecting subexpression of expression that has none.".into()),
+        };
+        cur = (next, 0);
+    }
+    let mut e = cur.0;
+    if matches!(e.e, E::AssumeProve | E::StepRef) {
+        return Err("ASSUME/PROVE used where an expression is required.".into());
+    }
+    let module = e.module.get().or(Some(d.module));
+    for defs in lets.into_iter().rev() {
+        e = leak(Node::new(e.loc, E::Let { defs, body: e }));
+        e.module.set(module);
+    }
+    Ok(leak(Def::new(full, params, Some(e), d.module, true, d.loc)))
 }
 
 // ---- expression levels: 0 constant, 1 state, 2 action, 3 temporal ----
@@ -802,7 +1070,7 @@ fn level_of_inner(
         }
         E::Lambda { body, .. } => up!(body),
         E::Let { defs, body } => {
-            for d in defs {
+            for d in defs.iter() {
                 if let LetDef::Def(d) = d {
                     up!(&d.body);
                 }
@@ -996,7 +1264,7 @@ fn collect_refs(n: N, out: &Rc<RefCell<HashSet<Name>>>) {
 
 /// Calls `f` on every direct child expression of `n` (including LET definitions and instance substitutions).
 pub fn for_children(n: N, f: &mut dyn FnMut(N)) {
-    let mut bounds = |bs: &'static [Bound], f: &mut dyn FnMut(N)| {
+    let bounds = |bs: &'static [Bound], f: &mut dyn FnMut(N)| {
         for b in bs {
             if let Some(s) = &b.set {
                 f(s);
@@ -1005,18 +1273,9 @@ pub fn for_children(n: N, f: &mut dyn FnMut(N)) {
     };
     match &n.e {
         E::Num(_) | E::Str(..) | E::Bool(_) | E::At | E::StepRef | E::AssumeProve => {}
-        E::App { args, sel, .. } => {
+        E::App { args, .. } => {
             for a in args {
                 f(a);
-            }
-            if let Some(sel) = sel {
-                for s in sel {
-                    if let Sel::Args(a) = s {
-                        for x in a {
-                            f(x);
-                        }
-                    }
-                }
             }
         }
         E::Op(_, a) => {
@@ -1034,7 +1293,7 @@ pub fn for_children(n: N, f: &mut dyn FnMut(N)) {
             }
         }
         E::Let { defs, body } => {
-            for d in defs {
+            for d in defs.iter() {
                 match d {
                     LetDef::Def(d) => f(&d.body),
                     LetDef::Inst(d) => match d.inst_substs.get() {
@@ -1119,26 +1378,24 @@ pub fn let_closed(d: &'static DefNode) -> bool {
         let mark = bound.len();
         let r = match &n.e {
             E::At | E::StepRef | E::AssumeProve | E::TQuant { .. } => false,
-            E::App { name, args, sel, r, .. } => {
-                sel.is_none()
-                    && match r.get() {
-                        Res::Local => bound.contains(name),
-                        Res::Decl(dc) => !dc.is_var && dc.subst.get().is_none() && dc.arity == 0,
-                        Res::Def(x) => {
-                            let x = x.resolved();
-                            if x.inst.is_some() {
-                                false
-                            } else if x.builtin.get().is_some() {
-                                // standard modules whose operators are pure functions of their arguments
-                                matches!(&*x.module.to_string(), "Naturals" | "Integers" | "Reals" | "Sequences" | "FiniteSets" | "Bags")
-                            } else {
-                                // a user constant: evaluated once anyway
-                                x.params.is_empty() && def_level(x) == 0
-                            }
+            E::App { name, args, r, .. } => {
+                (match r.get() {
+                    Res::Local => bound.contains(name),
+                    Res::Decl(dc) => !dc.is_var && dc.subst.get().is_none() && dc.arity == 0,
+                    Res::Def(x) => {
+                        let x = x.resolved();
+                        if x.inst.is_some() {
+                            false
+                        } else if x.builtin.get().is_some() {
+                            // standard modules whose operators are pure functions of their arguments
+                            matches!(&*x.module.to_string(), "Naturals" | "Integers" | "Reals" | "Sequences" | "FiniteSets" | "Bags")
+                        } else {
+                            // a user constant: evaluated once anyway
+                            x.params.is_empty() && def_level(x) == 0
                         }
-                        Res::None => false,
                     }
-                    && args.iter().all(|a| ok(a, bound))
+                    Res::None => false,
+                }) && args.iter().all(|a| ok(a, bound))
             }
             E::Quant { bounds, body, .. } | E::FnDef { bounds, body, .. } => {
                 let sets = bounds.iter().all(|b| b.set.as_ref().map_or(false, |s| ok(s, bound)));
@@ -1168,7 +1425,7 @@ pub fn let_closed(d: &'static DefNode) -> bool {
             }
             E::Let { defs, body } => {
                 let mut all = true;
-                for d in defs {
+                for d in defs.iter() {
                     match d {
                         LetDef::Inst(_) => all = false,
                         LetDef::Def(d) => {
@@ -1210,7 +1467,7 @@ pub fn tail_fn(n: N) -> bool {
         E::Case { arms, other } => arms.iter().any(|(_, e)| tail_fn(e)) || other.as_ref().map_or(false, |o| tail_fn(o)),
         E::Let { body, .. } => tail_fn(body),
         E::FnApp { f, .. } => tail_fn(f),
-        E::App { args, sel, r, .. } if sel.is_none() => match r.get() {
+        E::App { args, r, .. } => match r.get() {
             Res::Local => match n.ld.get() {
                 Some(LocalDef::Fn) if args.is_empty() => true,
                 Some(LocalDef::Let(d)) if args.is_empty() => tail_fn(&d.body),

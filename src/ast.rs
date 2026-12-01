@@ -64,10 +64,29 @@ pub struct Bound {
     pub set: Option<Box<Node>>,
 }
 
-pub enum Sel {
+/// One `!`-separated part of a general identifier: `Op(args)`, `!lab(args)`, `!2`, `!<<`, `!>>`, `!@`, `!:`, `!(args)`.
+/// The arguments of all parts are in `E::App::args`, in order; `nargs` is how many this part has.
+pub struct Sel {
+    pub k: SelK,
+    pub nargs: usize,
+}
+
+#[derive(Copy, Clone)]
+pub enum SelK {
+    Name(Name),
     Num(i64),
-    Sym(Rc<str>),
-    Args(Vec<Node>),
+    Left,
+    Right,
+    At,
+    Colon,
+    Args,
+}
+
+/// What stands in front of an expression without being a node of its own: a label `lab(x, y)::` or the bullet of a
+/// junction list with one item. Only subexpression selectors look at them.
+pub enum Wrap {
+    Label(Name, Vec<Name>),
+    Bullet,
 }
 
 pub struct DefNode {
@@ -116,10 +135,11 @@ pub enum E {
     At,
     StepRef,
     AssumeProve,
+    /// `sel` is what the parser saw when the name has a `!`; name resolution turns it into `r`, nothing else reads it.
     App { name: Name, args: Vec<Node>, sel: Option<Vec<Sel>>, r: Cell<Res>, implicit: bool },
     Op(K, Vec<Node>),
     Case { arms: Vec<(Node, Node)>, other: Option<Box<Node>> },
-    Let { defs: Vec<LetDef>, body: Box<Node> },
+    Let { defs: &'static [LetDef], body: N },
     Quant { forall: bool, bounds: Vec<Bound>, body: Box<Node> },
     Choose { bound: Bound, body: Box<Node> },
     SetFilter { bound: Bound, pred: Box<Node> },
@@ -148,14 +168,15 @@ pub struct Node {
     pub tf: Cell<i8>,                    // cache of modules::tail_fn (-1 unknown)
     pub op_arg: Cell<bool>,              // a bare operator name where an operator argument is expected
     pub ld: Cell<Option<LocalDef>>,      // App resolved to a local definition
-    pub junction: bool,
+    pub junction: bool, // a junction list of two or more items
     pub paren: bool,
+    pub wraps: Vec<Wrap>, // outermost first
     pub e: E,
 }
 
 impl Node {
     pub fn new(loc: Loc, e: E) -> Node {
-        Node { loc, module: Cell::new(None), lvl: Cell::new(-1), tf: Cell::new(-1), op_arg: Cell::new(false), ld: Cell::new(None), junction: false, paren: false, e }
+        Node { loc, module: Cell::new(None), lvl: Cell::new(-1), tf: Cell::new(-1), op_arg: Cell::new(false), ld: Cell::new(None), junction: false, paren: false, wraps: Vec::new(), e }
     }
     pub fn is_k(&self, k: K) -> bool {
         matches!(&self.e, E::Op(k2, _) if *k2 == k)

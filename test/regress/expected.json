@@ -1,0 +1,292 @@
+{
+ "issue18-cardinality-of-nested-filter": {
+  "exit": 12,
+  "generated": 7,
+  "distinct": 6
+ },
+ "issue10-print-cross": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-print-tuple-pattern": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-print-subset": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-print-fcnset": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-print-recset": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-print-named-base": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-print-explicit": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-print-interval": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-inv-printt": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-inv-cardinality": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-inv-exists": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-inv-plain": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue10-inv-id": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue3-init-filter": {
+  "exit": 0,
+  "generated": 2,
+  "distinct": 1
+ },
+ "issue3-init-filter-in-definition": {
+  "exit": 0,
+  "generated": 4,
+  "distinct": 2
+ },
+ "issue3-init-filter-nested": {
+  "exit": 0,
+  "generated": 4,
+  "distinct": 2
+ },
+ "issue3-init-filter-in-choice": {
+  "exit": 0,
+  "generated": 6,
+  "distinct": 3
+ },
+ "next-filter-of-old-state": {
+  "exit": 0,
+  "generated": 4,
+  "distinct": 4
+ },
+ "next-filter-of-new-state": {
+  "exit": 0,
+  "generated": 9,
+  "distinct": 6
+ },
+ "filter-in-let-used-twice": {
+  "exit": 0,
+  "generated": 4,
+  "distinct": 4
+ },
+ "issue15-exists-over-filtered-function-set": {
+  "exit": 0,
+  "generated": 6433,
+  "distinct": 584
+ },
+ "port-alias": {
+  "exit": 12,
+  "generated": 3,
+  "distinct": 3
+ },
+ "port-axiom-skip": {
+  "exit": 0,
+  "generated": 2,
+  "distinct": 1
+ },
+ "port-lazy-cup": {
+  "exit": 0,
+  "generated": 2,
+  "distinct": 1
+ },
+ "port-lazy-param": {
+  "exit": 0,
+  "generated": 2,
+  "distinct": 1
+ },
+ "port-lazy-union": {
+  "exit": 0,
+  "generated": 2,
+  "distinct": 1
+ },
+ "port-instance-of-extended-module": {
+  "exit": 0,
+  "generated": 6,
+  "distinct": 5
+ },
+ "port-precedence-conflict-prefix-infix": {
+  "exit": 150,
+  "generated": null,
+  "distinct": null
+ },
+ "port-precedence-conflict-infix-prefix": {
+  "exit": 150,
+  "generated": null,
+  "distinct": null
+ },
+ "port-step-reference": {
+  "exit": 0,
+  "generated": 2,
+  "distinct": 1
+ },
+ "issue31-primed-argument-chain": {
+  "exit": 0,
+  "generated": 2,
+  "distinct": 2
+ },
+ "step-predicate-P1": {
+  "exit": 0,
+  "generated": 13,
+  "distinct": 8
+ },
+ "step-predicate-P2": {
+  "exit": 13,
+  "generated": 5,
+  "distinct": 4
+ },
+ "step-predicate-P3": {
+  "exit": 0,
+  "generated": 13,
+  "distinct": 8
+ },
+ "step-predicate-action-constraint": {
+  "exit": 0,
+  "generated": 13,
+  "distinct": 8
+ },
+ "labels-and-subexpression-selectors": {
+  "exit": 0,
+  "generated": 6,
+  "distinct": 5
+ },
+ "label-not-found": {
+  "exit": 150,
+  "generated": null,
+  "distinct": null
+ },
+ "label-without-bound-identifier": {
+  "exit": 150,
+  "generated": null,
+  "distinct": null
+ },
+ "selector-of-missing-operand": {
+  "exit": 150,
+  "generated": null,
+  "distinct": null
+ },
+ "issue59-scoped-override-of-a-module-reached-through-another": {
+  "exit": 0,
+  "generated": 3,
+  "distinct": 3
+ },
+ "issue50-huge-record-set": {
+  "exit": 10,
+  "generated": null,
+  "distinct": null
+ },
+ "issue50-huge-product": {
+  "exit": 10,
+  "generated": null,
+  "distinct": null
+ },
+ "issue50-huge-empty-component": {
+  "exit": 0,
+  "generated": 2,
+  "distinct": 1
+ },
+ "issue45-filter-reads-state-through-let": {
+  "exit": 0,
+  "generated": 3,
+  "distinct": 3
+ },
+ "issue45-filter-reads-state-through-let-direct": {
+  "exit": 0,
+  "generated": 3,
+  "distinct": 3
+ },
+ "issue45-filter-reads-state-through-argument": {
+  "exit": 0,
+  "generated": 3,
+  "distinct": 3
+ },
+ "issue45-filter-reads-state-through-function-argument": {
+  "exit": 0,
+  "generated": 3,
+  "distinct": 3
+ },
+ "issue45-filter-reads-state-through-instance": {
+  "exit": 0,
+  "generated": 3,
+  "distinct": 3
+ },
+ "issue45-filter-reads-state-through-primed-argument": {
+  "exit": 0,
+  "generated": 3,
+  "distinct": 3
+ },
+ "issue45-filter-in-a-guard": {
+  "exit": 0,
+  "generated": 7,
+  "distinct": 6
+ },
+ "issue45-filter-assigned-to-a-variable": {
+  "exit": 0,
+  "generated": 3,
+  "distinct": 3
+ },
+ "issue58-initial-state-violation-before-a-failing-state": {
+  "exit": 12,
+  "generated": null,
+  "distinct": null
+ },
+ "issue58-initial-state-invariant-reads-what-init-set": {
+  "exit": 0,
+  "generated": 6,
+  "distinct": 3
+ },
+ "issue58-initial-state-invariant-fails-on-the-first": {
+  "exit": 12,
+  "generated": null,
+  "distinct": null
+ },
+ "issue61-tlcfp-distinguishes-values": {
+  "exit": 12,
+  "generated": 2,
+  "distinct": 2
+ },
+ "issue49-large-ksubset-is-finite": {
+  "exit": 0,
+  "generated": 2,
+  "distinct": 1
+ },
+ "issue60-counterexample-of-a-clean-run": {
+  "exit": 0,
+  "generated": 3,
+  "distinct": 3
+ }
+}

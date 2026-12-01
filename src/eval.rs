@@ -15,22 +15,47 @@ thread_local! {
     static STACK_LIMIT: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 const ANY: u64 = 1;
+/// Tag of a cell mark that names a frozen pair of states instead of a state id (`Evaluator::with_pair`).
+const PAIR: u64 = 1 << 63;
 
 /// A (possibly partial) assignment of values to variables. `Undef` marks an unassigned variable.
 /// Interior mutability is confined to `get`/`set`, which never hand out references.
 pub struct StateData {
-    pub id: u64,
+    /// a number no other state of this thread has had (what the evaluator keys its per-state caches on);
+    /// `refill` gives the state a new one
+    id: Cell<u64>,
     vals: UnsafeCell<Vec<Value>>,
+}
+fn next_state_id() -> u64 {
+    NEXT_STATE_ID.with(|c| {
+        let v = c.get();
+        c.set(v + 1);
+        v
+    })
 }
 pub type StateRef = Rc<StateData>;
 impl StateData {
     pub fn new(vals: Vec<Value>) -> StateRef {
-        let id = NEXT_STATE_ID.with(|c| {
-            let v = c.get();
-            c.set(v + 1);
-            v
-        });
-        Rc::new(StateData { id, vals: UnsafeCell::new(vals) })
+        Rc::new(StateData { id: Cell::new(next_state_id()), vals: UnsafeCell::new(vals) })
+    }
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id.get()
+    }
+    /// Makes this another state: the values `fill` puts in (all of them), under a new number. Only for a
+    /// state nothing else holds on to but the evaluator (whose state it may be).
+    pub fn refill(&self, fill: impl FnOnce(&mut Vec<Value>)) {
+        let old;
+        {
+            // SAFETY: single-threaded; the vector is not borrowed elsewhere while this runs, and the old
+            // values are dropped after the borrow ends.
+            let v = unsafe { &mut *self.vals.get() };
+            let mut nv = Vec::with_capacity(v.len());
+            fill(&mut nv);
+            old = std::mem::replace(v, nv);
+        }
+        drop(old);
+        self.id.set(next_state_id());
     }
     pub fn blank(n: usize) -> StateRef {
         StateData::new(vec![Value::Undef; n])
@@ -380,6 +405,45 @@ pub fn check_stack() -> R<()> {
     Ok(())
 }
 
+/// `v` with every lazy filtered set in it enumerated; None when there is none.
+fn settle_value(v: &Value) -> R<Option<Value>> {
+    fn lazy(s: &SetV) -> bool {
+        match &s.k {
+            SetK::Filter(_) => true,
+            SetK::Cup(a, b) | SetK::Cap(a, b) | SetK::Diff(a, b) | SetK::FcnSet(a, b) => lazy(a) || lazy(b),
+            SetK::Subset(a) | SetK::Seq(a) | SetK::KSubset(_, a) => lazy(a),
+            SetK::RecSet(_, ss) | SetK::Cross(ss) | SetK::Union(ss) => ss.iter().any(|x| lazy(x)),
+            _ => false,
+        }
+    }
+    fn all(vs: &[Value]) -> R<Option<Vec<Value>>> {
+        let mut out: Option<Vec<Value>> = None;
+        for (i, x) in vs.iter().enumerate() {
+            if let Some(n) = settle_value(x)? {
+                out.get_or_insert_with(|| vs.to_vec())[i] = n;
+            }
+        }
+        Ok(out)
+    }
+    Ok(match v {
+        Value::Set(s) if lazy(s) => {
+            if !s.enumerable() {
+                return Ok(None);
+            }
+            let es = s.elems()?;
+            Some(SetV::of(all(es)?.unwrap_or_else(|| es.to_vec())))
+        }
+        Value::Set(s) => match &s.k {
+            SetK::Enum(es) => all(es)?.map(SetV::of),
+            _ => None,
+        },
+        Value::Tuple(t) => all(&t.e)?.map(|e| Value::Tuple(TupleV::rc(e))),
+        Value::Record(r) => all(&r.vals)?.map(|e| Value::Record(Rc::new(RecordV::new(r.names.clone(), e)))),
+        Value::Fcn(f) => all(&f.vals)?.map(|e| Value::Fcn(Rc::new(FcnV::new(f.dom.clone(), e)))),
+        _ => None,
+    })
+}
+
 pub(crate) fn captures_ctx(v: &Value) -> bool {
     fn set(s: &SetV) -> bool {
         match &s.k {
@@ -451,6 +515,14 @@ pub struct Evaluator {
     pub init_mode: Cell<bool>,          // enumerating initial states: `cur` is partial and mutable
     pub prime_depth: Cell<u32>,
     pub st_touch: Cell<u64>,
+    /// A pair of complete states that stays as it is while a predicate on the step is evaluated (see
+    /// `with_pair`): (id of `cur`, address of `nxt`, a number unique to this evaluation; 0 when none).
+    pair: Cell<(u64, usize, u64)>,
+    pair_seq: Cell<u64>,
+    /// lazy filtered sets made so far whose predicate reads the state (see `settle`)
+    pub lazy_made: Cell<u64>,
+    /// the argument of the last `TLCDefer` evaluated, not yet run (simulate.rs)
+    pub deferred: RefCell<Option<Value>>,
     pub pr_touch: Cell<u64>,
     pub call_depth: Cell<u32>,
     pub n_assigned: Cell<i64>, // number of target variables assigned during enumeration
@@ -463,15 +535,10 @@ pub struct Evaluator {
     pub host: RefCell<crate::host::HostRef>,
     /// while set, `eval` records the chain of expressions being evaluated (for TLC's message 2103)
     pub tracing: Cell<bool>,
-    /// `tracing`, or the read tracker of stepstats.rs is on: `eval` then takes its instrumented path. The
-    /// one flag ordinary evaluation tests.
-    pub hooked: Cell<bool>,
     pub trace_stack: RefCell<Vec<N>>,
     /// lazily built records for TLCGet("spec")
     pub spec_info: RefCell<Option<Box<dyn Fn() -> R<Value>>>>,
     pub rng: Cell<u64>,
-    /// EVERYSTATE_CACHE_STATS: the read tracker of the step-cache estimate (see stepstats.rs)
-    pub steps: crate::stepstats::StepStats,
     pub(crate) at: Name,
     lambda: Name,
     enabled_mark: Name,
@@ -482,9 +549,9 @@ pub struct Evaluator {
 /// environment (where a substitution could stand for it). None for everything else.
 #[inline]
 pub(crate) fn plain_var(e: N, ctx: &C) -> Option<i64> {
-    if let E::App { args, sel, r, .. } = &e.e {
+    if let E::App { args, r, .. } = &e.e {
         if let Res::Decl(d) = r.get() {
-            if d.is_var && d.idx.get() >= 0 && args.is_empty() && sel.is_none() && ctx.as_ref().map_or(true, |c| !c.env && c.base.is_none()) {
+            if d.is_var && d.idx.get() >= 0 && args.is_empty() && ctx.as_ref().map_or(true, |c| !c.env && c.base.is_none()) {
                 return Some(d.idx.get() as i64);
             }
         }
@@ -506,6 +573,10 @@ impl Evaluator {
             init_mode: Cell::new(false),
             prime_depth: Cell::new(0),
             st_touch: Cell::new(0),
+            pair: Cell::new((0, 0, 0)),
+            pair_seq: Cell::new(0),
+            lazy_made: Cell::new(0),
+            deferred: RefCell::new(None),
             pr_touch: Cell::new(0),
             call_depth: Cell::new(0),
             n_assigned: Cell::new(0),
@@ -517,11 +588,9 @@ impl Evaluator {
             tlc_cache: RefCell::new(HashMap::new()),
             host: RefCell::new(Rc::new(crate::host::NullHost)),
             tracing: Cell::new(false),
-            hooked: Cell::new(false),
             trace_stack: RefCell::new(Vec::new()),
             spec_info: RefCell::new(None),
             rng: Cell::new(0x9E3779B97F4A7C15),
-            steps: crate::stepstats::StepStats::new(),
             at: name("@"),
             lambda: name("LAMBDA"),
             enabled_mark: name("\u{0}enabled"),
@@ -533,11 +602,6 @@ impl Evaluator {
 
     pub fn set_tracing(&self, on: bool) {
         self.tracing.set(on);
-        self.hooked.set(on || self.steps.on.get());
-    }
-    pub(crate) fn set_steps_on(&self, on: bool) {
-        self.steps.on.set(on);
-        self.hooked.set(on || self.tracing.get());
     }
     pub fn fail<T>(&self, msg: String, n: N) -> R<T> {
         Err(Box::new(Fail::Tla(TlaError { msg, loc: Some(n.loc), module: n.module_str(), kind: "eval" })))
@@ -563,7 +627,7 @@ impl Evaluator {
     }
     #[inline]
     fn cur_id(&self) -> u64 {
-        self.cur.borrow().id
+        self.cur.borrow().id()
     }
 
     // ---------- context helpers ----------
@@ -585,6 +649,82 @@ impl Evaluator {
             c = n.next.as_ref();
         }
         eval_err(format!("Internal error: unbound local identifier {}", name))
+    }
+    /// The level of what the names in `n` stand for in `ctx` where that is delayed: 0, 1 (it reads the
+    /// state) or 2 (the next state). `level_of` takes a local name for a constant, but an operator
+    /// argument, a LET definition and the substitution of an instance are expressions, evaluated when the
+    /// name is used and in the state the evaluator is in then. `seen`: the bindings already looked at.
+    fn delayed_level(&self, n: N, ctx: &C, seen: &mut Vec<usize>) -> i8 {
+        let mut l = 0;
+        if let E::App { name, r, .. } = &n.e {
+            match r.get() {
+                Res::Local => l = self.binding_level(*name, ctx, seen),
+                // inside an instance: a constant of the instantiated module, and the constants a definition
+                // of that module reaches, stand for the expressions substituted for them
+                Res::Decl(d) if !d.is_var => l = self.env_lookup(&base_of(ctx), d.name).map_or(0, |v| self.value_level(&v, seen)),
+                Res::Def(d) => {
+                    let base = base_of(ctx);
+                    if base.is_some() {
+                        let refs: Vec<Name> = crate::modules::decl_refs(d).borrow().iter().copied().collect();
+                        for nm in refs {
+                            l = l.max(self.env_lookup(&base, nm).map_or(0, |v| self.value_level(&v, seen)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        crate::modules::for_children(n, &mut |c| {
+            if l < 2 {
+                l = l.max(self.delayed_level(c, ctx, seen));
+            }
+        });
+        l
+    }
+    fn binding_level(&self, name: Name, ctx: &C, seen: &mut Vec<usize>) -> i8 {
+        let mut head: Option<&Rc<Ctx>> = None;
+        let mut c = ctx.as_ref();
+        while let Some(x) = c {
+            if x.let_head {
+                head = Some(x);
+            }
+            if x.name == name {
+                return match &x.val {
+                    Bind::Val(v) => self.value_level(v, seen),
+                    Bind::LetLazy { body, .. } => self.node_level(body, &head.cloned(), Rc::as_ptr(x) as usize, seen),
+                    Bind::LetOp(d) => self.node_level(&d.body, &head.cloned(), Rc::as_ptr(x) as usize, seen),
+                    Bind::LetInst(_) => 2,
+                };
+            }
+            c = x.next.as_ref();
+        }
+        0 // bound inside the expression itself
+    }
+    fn value_level(&self, v: &Value, seen: &mut Vec<usize>) -> i8 {
+        match v {
+            Value::Thunk(lz) => self.node_level(lz.e, &lz.ctx, Rc::as_ptr(lz) as usize, seen),
+            Value::Closure(c) => self.node_level(c.body, &c.ctx, Rc::as_ptr(c) as usize, seen),
+            Value::LazyFcn(f) => self.node_level(f.node, &f.ctx, Rc::as_ptr(f) as usize, seen),
+            Value::DefRef(d) if d.base.is_some() => 2,
+            Value::DefRef(d) => crate::modules::def_level(d.def),
+            _ => 0,
+        }
+    }
+    /// The level of the delayed expression `n` in `ctx`, held by the binding or value at address `at`.
+    fn node_level(&self, n: N, ctx: &C, at: usize, seen: &mut Vec<usize>) -> i8 {
+        if seen.contains(&at) {
+            return 0; // counted where it was first met (a recursive LET operator meets itself)
+        }
+        if seen.len() >= 256 {
+            return 2;
+        }
+        seen.push(at);
+        let l = crate::modules::level_of(n);
+        if l < 2 {
+            l.max(self.delayed_level(n, ctx, seen))
+        } else {
+            l
+        }
     }
     /// The binding of a local name as a value (LET definitions become thunks / closures).
     pub fn lookup_value(&self, ctx: &C, name: Name, n: Option<N>) -> R<Value> {
@@ -631,18 +771,47 @@ impl Evaluator {
         }
     }
 
+    /// Evaluate `f` on the step from the current state to the next state, both complete and unchanged for
+    /// the duration (an action property or an action constraint on a generated step). Inside, a cell whose
+    /// value read the next state is kept for the rest of this evaluation; without that, an argument such
+    /// as `x'` passed down a chain of definitions is recomputed at every use, which is exponential in the
+    /// depth of the chain (issue 31).
+    pub fn with_pair<T>(&self, f: impl FnOnce() -> T) -> T {
+        let seq = self.pair_seq.get() + 1;
+        self.pair_seq.set(seq);
+        let nxt = self.nxt.borrow().as_ref().map_or(0, |n| Rc::as_ptr(n) as usize);
+        let old = self.pair.replace((self.cur_id(), nxt, seq));
+        let r = f();
+        self.pair.set(old);
+        r
+    }
+    /// The mark of a cell computed from the frozen pair, when the evaluator is looking at exactly that
+    /// pair now (not inside a prime, an ENABLED or a lazy set evaluated in other states); else 0.
+    #[inline]
+    fn pair_mark(&self) -> u64 {
+        let (cur, nxt, seq) = self.pair.get();
+        if seq == 0 || self.prime_depth.get() != 0 || self.init_mode.get() || self.cur_id() != cur {
+            return 0;
+        }
+        match self.nxt.borrow().as_ref() {
+            Some(n) if Rc::as_ptr(n) as usize == nxt => PAIR | seq,
+            _ => 0,
+        }
+    }
     fn force_cell(&self, e: N, ctx: &C, v: &RefCell<Value>, st: &Cell<u64>, lazy: bool) -> R<Value> {
         let s = st.get();
         if s != 0 {
             if s == ANY {
                 return Ok(v.borrow().clone());
             }
-            if s == self.cur_id() && !self.init_mode.get() && self.prime_depth.get() == 0 {
-                self.st_touch.set(self.st_touch.get() + 1);
-                if self.steps.on.get() {
-                    // computed from the state before this unit began: it stands for the reads it made
-                    self.steps.elem(usize::MAX >> 8, Ok(e as *const Node as usize as u64), value_word(&v.borrow()));
+            if s & PAIR != 0 {
+                if s == self.pair_mark() {
+                    self.st_touch.set(self.st_touch.get() + 1);
+                    self.pr_touch.set(self.pr_touch.get() + 1);
+                    return Ok(v.borrow().clone());
                 }
+            } else if s == self.cur_id() && !self.init_mode.get() && self.prime_depth.get() == 0 {
+                self.st_touch.set(self.st_touch.get() + 1);
                 return Ok(v.borrow().clone());
             }
         }
@@ -655,6 +824,12 @@ impl Evaluator {
             } else if !self.init_mode.get() && self.prime_depth.get() == 0 {
                 *v.borrow_mut() = val.clone();
                 st.set(self.cur_id());
+            }
+        } else {
+            let m = self.pair_mark();
+            if m != 0 {
+                *v.borrow_mut() = val.clone();
+                st.set(m);
             }
         }
         Ok(val)
@@ -708,8 +883,8 @@ impl Evaluator {
             E::Dot { e, field } => {
                 // m.f where m is a local name bound to a record that has the field: the value is at hand,
                 // no thunk is needed (anything else, including a missing field, stays delayed)
-                if let E::App { name, args, sel, r, .. } = &e.e {
-                    if args.is_empty() && sel.is_none() && matches!(r.get(), Res::Local) {
+                if let E::App { name, args, r, .. } = &e.e {
+                    if args.is_empty() && matches!(r.get(), Res::Local) {
                         let mut c = ctx.as_ref();
                         while let Some(node) = c {
                             if node.name == *name {
@@ -725,7 +900,7 @@ impl Evaluator {
                     }
                 }
             }
-            E::App { name, args, sel, r, .. } if args.is_empty() && sel.is_none() => match r.get() {
+            E::App { name, args, r, .. } if args.is_empty() => match r.get() {
                 Res::Local => return self.lookup_value(ctx, *name, Some(n)),
                 Res::Def(d) => {
                     let d = d.resolved();
@@ -833,8 +1008,8 @@ impl Evaluator {
     /// Expand an `app` node one step: the body/context it denotes, or None if it is a plain value or builtin.
     pub fn expand_app(&self, n: N, ctx: &C) -> R<Expansion> {
         check_stack()?;
-        let (name, args, sel, r) = match &n.e {
-            E::App { name, args, sel, r, .. } => (*name, args, sel, r.get()),
+        let (name, args, r) = match &n.e {
+            E::App { name, args, r, .. } => (*name, args, r.get()),
             _ => return Ok(None),
         };
         let mut res: Expansion = None;
@@ -859,7 +1034,7 @@ impl Evaluator {
             },
             Res::Def(d) => {
                 let dd = d.over.get().unwrap_or(d);
-                if dd.builtin.get().is_some() && sel.is_none() {
+                if dd.builtin.get().is_some() {
                     // a builtin operator has no body to expand: do not build thunks for its arguments
                     return Ok(None);
                 }
@@ -892,9 +1067,6 @@ impl Evaluator {
             }
             Res::None => return self.fail(format!("Internal error: unresolved identifier {}", name), n),
         }
-        if let (Some(x), Some(sel)) = (&res, sel) {
-            res = Some(self.select(x.clone(), sel, n)?);
-        }
         Ok(res)
     }
 
@@ -913,37 +1085,6 @@ impl Evaluator {
             }
             _ => Ok(None),
         }
-    }
-
-    // Subexpression selectors: Op!1, Op!<<, Op!>> ...
-    fn select(&self, res: (N, C), sel: &'static [Sel], n: N) -> R<(N, C)> {
-        let mut body = res.0;
-        for s in sel {
-            let i: i64 = match s {
-                Sel::Sym(x) if &**x == ":" => continue,
-                Sel::Sym(x) if &**x == "<<" => 0,
-                Sel::Sym(x) if &**x == ">>" => 1,
-                Sel::Num(k) => k - 1,
-                _ => -1,
-            };
-            let kid: Option<N> = match &body.e {
-                E::Op(_, a) => a.get(i.max(0) as usize).filter(|_| i >= 0),
-                E::App { args, .. } | E::FnApp { args, .. } => args.get(i.max(0) as usize).filter(|_| i >= 0),
-                E::Quant { body: b, .. } | E::Choose { body: b, .. } | E::Lambda { body: b, .. } | E::Let { body: b, .. } | E::FnDef { body: b, .. } | E::TQuant { body: b, .. } => {
-                    if i == 0 {
-                        Some(&**b)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            match kid {
-                Some(k) => body = k,
-                None => return self.fail("Unsupported subexpression selector".to_string(), n),
-            }
-        }
-        Ok((body, res.1))
     }
 
     pub fn call_builtin(&self, bi: &'static Builtin, args: &[Value]) -> R<Value> {
@@ -1075,7 +1216,9 @@ impl Evaluator {
                 check_stack()?;
                 let (s0, p0) = (self.st_touch.get(), self.pr_touch.get());
                 let v = self.eval(body, &None)?;
-                if self.st_touch.get() == s0 && self.pr_touch.get() == p0 {
+                // (only a definition of constant level is a constant, as in TLC: reads that a delayed
+                // value will make later are not counted yet)
+                if self.st_touch.get() == s0 && self.pr_touch.get() == p0 && crate::modules::def_level(def) == 0 {
                     *def.cache.borrow_mut() = Some(v.clone());
                 }
                 return Ok(v);
@@ -1125,16 +1268,10 @@ impl Evaluator {
 
     #[inline]
     pub fn eval_app(&self, n: N, ctx: &C) -> R<Value> {
-        let (name, args, sel, r) = match &n.e {
-            E::App { name, args, sel, r, .. } => (*name, &args[..], sel, r.get()),
+        let (name, args, r) = match &n.e {
+            E::App { name, args, r, .. } => (*name, &args[..], r.get()),
             _ => unreachable!(),
         };
-        if sel.is_some() {
-            return match self.expand_app(n, ctx)? {
-                Some((b, c)) => self.eval(b, &c),
-                None => self.fail("Unsupported subexpression selector".into(), n),
-            };
-        }
         match r {
             Res::Local => {
                 let b = match self.lookup(ctx, name)? {
@@ -1184,9 +1321,6 @@ impl Evaluator {
                                 if idx >= 0 {
                                     let v = self.cur.borrow().get(idx as usize);
                                     self.pr_touch.set(self.pr_touch.get() + 1);
-                                    if self.steps.on.get() {
-                                        self.steps.var(idx as usize, &v, true);
-                                    }
                                     if matches!(v, Value::Undef) {
                                         return self.at_node(undefined_ident(d.name), n);
                                     }
@@ -1211,9 +1345,6 @@ impl Evaluator {
                     }
                     if matches!(v, Value::Undef) {
                         return self.at_node(undefined_ident(d.name), n);
-                    }
-                    if self.steps.on.get() {
-                        self.steps.var(idx.max(0) as usize, &v, self.prime_depth.get() > 0);
                     }
                     return Ok(v);
                 }
@@ -1396,18 +1527,10 @@ impl Evaluator {
 
     #[inline(never)]
     pub fn eval(&self, n: N, ctx: &C) -> R<Value> {
-        if self.hooked.get() {
-            return self.eval_hooked(n, ctx);
-        }
-        self.eval_inner(n, ctx)
-    }
-    #[cold]
-    #[inline(never)]
-    fn eval_hooked(&self, n: N, ctx: &C) -> R<Value> {
         if self.tracing.get() {
             return self.eval_traced(n, ctx);
         }
-        self.eval_steps(n, ctx)
+        self.eval_inner(n, ctx)
     }
     #[cold]
     #[inline(never)]
@@ -1422,7 +1545,7 @@ impl Evaluator {
     #[inline(always)]
     pub(crate) fn eval_inner(&self, n: N, ctx: &C) -> R<Value> {
         match &n.e {
-            E::App { r, name, sel, .. } => {
+            E::App { r, name, .. } => {
                 // The most frequent leaves, without the general application path: a state variable or a
                 // constant outside any instance context, and a local identifier bound to a plain value.
                 match r.get() {
@@ -1456,7 +1579,7 @@ impl Evaluator {
                                     if matches!(v, Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_) | Value::Tuple(_) | Value::Record(_) | Value::Fcn(_) | Value::Set(_)) {
                                         return Ok(v.clone());
                                     }
-                                    if let (Value::Thunk(lz), None) = (v, sel) {
+                                    if let Value::Thunk(lz) = v {
                                         // a delayed argument: force it here (as eval_app would after a second lookup)
                                         let v = self.force(lz)?;
                                         return match &v {
@@ -1486,7 +1609,7 @@ impl Evaluator {
     fn eval_app_forced(&self, n: N, ctx: &C) -> R<Value> {
         let v = match &n.e {
             // an application of a definition (user-defined or builtin): no need to look at the other cases
-            E::App { args, sel: None, r, .. } => match r.get() {
+            E::App { args, r, .. } => match r.get() {
                 Res::Def(d) => self.apply_def(d, n, args, ctx)?,
                 _ => self.eval_app(n, ctx)?,
             },
@@ -1612,6 +1735,28 @@ impl Evaluator {
             E::SetFilter { bound, pred } => {
                 let s = self.eval_set(bound.set.as_ref().unwrap(), ctx)?;
                 if !s.reducible() {
+                    // The predicate is not evaluated now, so the reads it will make are not counted yet. Count
+                    // them here: a cell or definition holding this set must not be taken for a constant (or for
+                    // a value of this state alone, when the predicate has primes) and reused in another state.
+                    let mut lvl = crate::modules::level_of(pred);
+                    if lvl < 2 && ctx.is_some() {
+                        lvl = lvl.max(self.delayed_level(pred, ctx, &mut Vec::new()));
+                    }
+                    if lvl > 0 {
+                        self.lazy_made.set(self.lazy_made.get() + 1);
+                    }
+                    if self.prime_depth.get() > 0 {
+                        if lvl > 0 {
+                            self.pr_touch.set(self.pr_touch.get() + 1);
+                        }
+                    } else {
+                        if lvl > 0 {
+                            self.st_touch.set(self.st_touch.get() + 1);
+                        }
+                        if lvl > 1 {
+                            self.pr_touch.set(self.pr_touch.get() + 1);
+                        }
+                    }
                     // the predicate may depend on the state: capture it for later (lazy) evaluation
                     return Ok(Value::Set(Rc::new(SetV::new(SetK::Filter(Box::new(FilterSet {
                         s,
@@ -1674,12 +1819,7 @@ impl Evaluator {
                 Ok(Value::Set(Rc::new(SetV::new(SetK::RecSet(Rc::new(idx.iter().map(|&i| fields[i].0).collect()), sets)))))
             }
             E::Except { base, updates } => {
-                // (step-cache estimate: an EXCEPT on a variable reads the elements it replaces, when it uses them)
-                let pv = if self.steps.on.get() { plain_var(base, ctx) } else { None };
-                let mut f = match pv {
-                    Some(_) => self.steps_quiet(base, ctx)?,
-                    None => self.eval(base, ctx)?,
-                };
+                let mut f = self.eval(base, ctx)?;
                 for (path, val) in updates {
                     // the keys of the path, on the stack when there are at most two (the usual case)
                     let mut short: [Value; 2] = [Value::Undef, Value::Undef];
@@ -1697,13 +1837,6 @@ impl Evaluator {
                         long = v;
                         &long
                     };
-                    if let Some(i) = pv {
-                        let plain = path.len() == 1 && (matches!(val.e, E::Num(_) | E::Bool(_) | E::Str(..)) || matches!(&val.e, E::App { args, sel: None, .. } if args.is_empty()));
-                        if !plain {
-                            let old = self.apply_fcn(&f, &p[0], None).and_then(|o| value_word(&o));
-                            self.steps.elem(i as usize, value_word(&p[0]), old);
-                        }
-                    }
                     f = self.except_update(f, p, 0, val, ctx, n)?;
                 }
                 Ok(f)
@@ -1762,17 +1895,6 @@ impl Evaluator {
             K::Eqv => Ok(Value::Bool(self.eval_bool(&a[0], ctx)? == self.eval_bool(&a[1], ctx)?)),
             K::Eq => Ok(Value::Bool(val_eq(&self.eval(&a[0], ctx)?, &self.eval(&a[1], ctx)?)?)),
             K::Ne => Ok(Value::Bool(!val_eq(&self.eval(&a[0], ctx)?, &self.eval(&a[1], ctx)?)?)),
-            K::In | K::NotIn if self.steps.on.get() && plain_var(&a[1], ctx).is_some() => {
-                // (step-cache estimate: x \in var reads one element)
-                let x = self.eval(&a[0], ctx)?;
-                let s = match self.steps_quiet(&a[1], ctx)? {
-                    Value::Set(s) => s,
-                    _ => return Ok(Value::Bool(self.eval_set(&a[1], ctx)?.contains(&x)? == (k == K::In))),
-                };
-                let r = s.contains(&x)?;
-                self.steps.elem(plain_var(&a[1], ctx).unwrap() as usize, value_word(&x), Ok(r as u64));
-                Ok(Value::Bool(r == (k == K::In)))
-            }
             K::In => {
                 let x = self.eval(&a[0], ctx)?;
                 Ok(Value::Bool(self.eval_set(&a[1], ctx)?.contains(&x)?))
@@ -1780,27 +1902,6 @@ impl Evaluator {
             K::NotIn => {
                 let x = self.eval(&a[0], ctx)?;
                 Ok(Value::Bool(!self.eval_set(&a[1], ctx)?.contains(&x)?))
-            }
-            K::Cup | K::Diff if self.steps.on.get() && plain_var(&a[0], ctx).is_some() => {
-                // (step-cache estimate: var \cup S and var \ S are changes to the variable, not reads of it)
-                let x = match self.steps_quiet(&a[0], ctx)? {
-                    Value::Set(s) => s,
-                    _ => self.eval_set(&a[0], ctx)?,
-                };
-                let y = self.eval_set(&a[1], ctx)?;
-                if k == K::Cup {
-                    return self.set_union(x, y);
-                }
-                if x.reducible() {
-                    let mut out = Vec::new();
-                    for e in x.elems()? {
-                        if !y.contains(e)? {
-                            out.push(e.clone());
-                        }
-                    }
-                    return Ok(SetV::of(out));
-                }
-                Ok(Value::Set(Rc::new(SetV::new(SetK::Diff(x, y)))))
             }
             K::Subseteq => {
                 let (mut x, mut y) = (self.eval_set(&a[0], ctx)?, self.eval_set(&a[1], ctx)?);
@@ -1879,22 +1980,12 @@ impl Evaluator {
                 mk_set(all)
             }
             K::Domain => {
-                let pv = if self.steps.on.get() { plain_var(&a[0], ctx) } else { None };
-                let f = match pv {
-                    Some(_) => self.steps_quiet(&a[0], ctx)?,
-                    None => self.eval_fn_operand(&a[0], ctx)?,
-                };
+                let f = self.eval_fn_operand(&a[0], ctx)?;
                 if let Value::LazyFcn(lf) = &f {
                     return Ok(Value::Set(lf.domain(self)?));
                 }
                 match domain_of(&f) {
-                    Some(d) => {
-                        let d = Value::Set(d);
-                        if let Some(i) = pv {
-                            self.steps_domain(i as usize, &d);
-                        }
-                        Ok(d)
-                    }
+                    Some(d) => Ok(Value::Set(d)),
                     None => self.fail(format!("Attempted to apply the operator DOMAIN to the non-function value\n{}", fmt(&f)), n),
                 }
             }
@@ -1971,7 +2062,7 @@ impl Evaluator {
         let tf = f.tf.get();
         if if tf >= 0 { tf == 1 } else { crate::modules::tail_fn(f) } {
             self.eval_lazy(f, ctx)
-        } else if let E::App { name, args, sel, r, .. } = &f.e {
+        } else if let E::App { name, args, r, .. } = &f.e {
             // An operator parameter or bound identifier: TLC forces its lazy value in keep-lazy mode too, so
             // `Op(f, x) == f[x]` applied to a function definition computes one point, not the whole function.
             if let Res::Decl(d) = r.get() {
@@ -1991,7 +2082,7 @@ impl Evaluator {
                     }
                 }
             }
-            if args.is_empty() && sel.is_none() && matches!(r.get(), Res::Local) {
+            if args.is_empty() && matches!(r.get(), Res::Local) {
                 match self.lookup(ctx, *name)? {
                     Looked::Val(Value::Thunk(lz)) => return self.force_lazy(&lz),
                     Looked::Val(v) if matches!(v, Value::Tuple(_) | Value::Record(_) | Value::Fcn(_) | Value::LazyFcn(_)) => return Ok(v),
@@ -2288,7 +2379,7 @@ impl Evaluator {
 
     fn except_update(&self, f: Value, path: &[Value], i: usize, val_node: N, ctx: &C, n: N) -> R<Value> {
         self.except_with(f, path, i, &mut |old: Value| -> R<Value> {
-            if matches!(val_node.e, E::Num(_) | E::Bool(_) | E::Str(..)) || matches!(&val_node.e, E::App { args, sel: None, .. } if args.is_empty()) {
+            if matches!(val_node.e, E::Num(_) | E::Bool(_) | E::Str(..)) || matches!(&val_node.e, E::App { args, .. } if args.is_empty()) {
                 // a literal or a name: `@` cannot occur in it, so it needs no binding
                 return self.eval(val_node, ctx);
             }
@@ -2318,6 +2409,7 @@ impl Evaluator {
                     Some(v) => {
                         v.e[k] = nv;
                         v.h.set(0);
+                        v.canon.set(0);
                         Ok(Value::Tuple(t))
                     }
                     None => {
@@ -2341,6 +2433,7 @@ impl Evaluator {
                     Some(v) => {
                         v.vals[k] = nv;
                         v.h.set(0);
+                        v.canon.set(0);
                         Ok(Value::Record(r))
                     }
                     None => {
@@ -2360,6 +2453,7 @@ impl Evaluator {
                     Some(v) => {
                         v.vals[k] = nv;
                         v.h.set(0);
+                        v.canon.set(0);
                         Ok(Value::Fcn(fc))
                     }
                     None => {
@@ -2383,6 +2477,17 @@ impl Evaluator {
             }
             f => self.fail(format!("Attempted to apply EXCEPT to the non-function value\n{}", fmt(&f)), n),
         }
+    }
+
+    /// A value about to become the value of a variable. A lazy filtered set inside it keeps the states it was
+    /// made in, and those are buffers that change once the enumeration moves on: enumerate it now. Nothing
+    /// is looked at unless the run has made such a set.
+    #[inline]
+    pub fn settle(&self, v: Value) -> R<Value> {
+        if self.lazy_made.get() == 0 {
+            return Ok(v);
+        }
+        Ok(settle_value(&v)?.unwrap_or(v))
     }
 
     // ---------- lazy filtered sets ----------
@@ -2500,7 +2605,7 @@ impl Evaluator {
                 continue;
             }
             let (name, r) = match &e.e {
-                E::App { name, args, sel, r, .. } if args.is_empty() && sel.is_none() => (*name, r.get()),
+                E::App { name, args, r, .. } if args.is_empty() => (*name, r.get()),
                 _ => return Ok(-1),
             };
             match r {
@@ -2583,7 +2688,7 @@ impl Evaluator {
                     ctx = self.bind_let(defs, &ctx);
                     lhs = body;
                 }
-                E::App { name, args, r, sel, .. } if args.is_empty() => match r.get() {
+                E::App { name, args, r, .. } if args.is_empty() => match r.get() {
                     Res::Local => match self.lookup(&ctx, *name)? {
                         Looked::Val(Value::Thunk(lz)) => {
                             lhs = lz.e;
@@ -2597,7 +2702,7 @@ impl Evaluator {
                         }
                         _ => return Ok(-1),
                     },
-                    Res::Def(_) if sel.is_none() => match self.expand_app(lhs, &ctx)? {
+                    Res::Def(_) => match self.expand_app(lhs, &ctx)? {
                         // a definition whose body is a primed variable (a == x')
                         None => return Ok(-1),
                         Some((b, c)) => {
@@ -2722,6 +2827,7 @@ impl Evaluator {
                         let tgt = tgt as usize;
                         if arr.is_undef(tgt) {
                             let v = self.eval(&a[1], ctx)?;
+                            let v = self.settle(v)?;
                             arr.set(tgt, v);
                             self.n_assigned.set(self.n_assigned.get() + 1);
                             let r = k();
@@ -2742,7 +2848,7 @@ impl Evaluator {
                             self.n_assigned.set(self.n_assigned.get() + 1);
                             let mut r = Ok(());
                             for x in es {
-                                arr.set(tgt, x.clone());
+                                arr.set(tgt, self.settle(x.clone())?);
                                 r = k();
                                 if r.is_err() {
                                     break;
@@ -2908,9 +3014,6 @@ impl Evaluator {
                         self.n_assigned.set(self.n_assigned.get() + 1);
                         set |= 1 << j;
                     } else {
-                        if self.steps.on.get() {
-                            self.steps.var(idx, &cur.get(idx), false);
-                        }
                         match val_eq(&nxt.get(idx), &cur.get(idx)) {
                             Ok(true) => {}
                             Ok(false) => {
@@ -2945,7 +3048,7 @@ impl Evaluator {
             }
             return go(self, items, 0, ctx, k);
         }
-        if let E::App { args, sel: None, r, .. } = &e.e {
+        if let E::App { args, r, .. } = &e.e {
             // a name for a tuple of variables (UNCHANGED vars): straight to the tuple
             if let (Res::Def(d), true) = (r.get(), args.is_empty()) {
                 let d = d.over.get().unwrap_or(d);
@@ -2978,9 +3081,6 @@ impl Evaluator {
                     return r;
                 }
                 let old = if idx >= nv { self.eval(e, ctx)? } else { self.cur.borrow().get(idx) };
-                if self.steps.on.get() {
-                    self.steps.var(idx, &old, false);
-                }
                 if val_eq(&nxt.get(idx), &old)? {
                     return k();
                 }

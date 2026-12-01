@@ -1,6 +1,6 @@
 //! Trace conformance: is a recorded run of the real system a behaviour of the specification?
 //!
-//! `fasttlc conform -trace run.jsonl Spec.tla` reads observations (one JSON object per line, or one
+//! `everystate conform -trace run.jsonl Spec.tla` reads observations (one JSON object per line, or one
 //! JSON array of them) and tracks the set of all spec states that are consistent with the observations
 //! so far: the initial states matching the first observation, then, for every further observation, the
 //! `Next`-successors of the current set that match it. The trace conforms when the set is not empty at
@@ -1142,7 +1142,7 @@ pub fn check_trace(model: &Model, trace: &str, opts: &ConformOptions) -> Report 
         r.ignored = ignored;
         return r;
     }
-    let ck = Checker::new(model, CheckOptions { check_deadlock: false, record_graph: false, par: None });
+    let ck = Checker::new(model, CheckOptions { check_deadlock: false, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None });
     let mut eng = Engine { model, ck, opts: opts.clone(), obs, nodes: vec![], cut: 0, cut_name: None };
     let total = eng.obs.len();
     let mut rep = match run(&mut eng) {
@@ -1526,7 +1526,7 @@ pub const USAGE: &str = concat!(
     "configuration, 10 assumption, 150 parse error, 151 config error, 255 evaluation error.\n"
 );
 
-/// `fasttlc conform ...` (the arguments after `conform`).
+/// `everystate conform ...` (the arguments after `conform`).
 pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 {
     let mut opts = ConformOptions::default();
     let (mut spec, mut config, mut trace): (Option<String>, Option<String>, Option<String>) = (None, None, None);

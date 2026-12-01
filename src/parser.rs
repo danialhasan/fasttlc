@@ -43,6 +43,29 @@ fn prefix(op: &str) -> Option<(i32, i32)> {
         _ => return None,
     })
 }
+/// The infix operators that are left-associative (SANY's Operators.java); the others do not associate.
+fn left_assoc(op: &str) -> bool {
+    matches!(
+        op,
+        "/\\" | "\\/" | "\\cdot" | "@@" | "\\cap" | "\\cup" | "##" | "$" | "$$" | "??" | "\\sqcap" | "\\sqcup" | "\\uplus" | "\\oplus" | "+" | "++" | "%%" | "|" | "||" | "\\X" | "-" | "--"
+            | "\\ominus" | "&" | "&&" | "*" | "**" | "\\odot" | "\\otimes" | "\\bigcirc" | "\\bullet" | "\\o" | "\\star"
+    )
+}
+/// The name SANY's messages give an operator the lexer has brought to one spelling.
+fn sany_name(op: &str) -> &str {
+    match op {
+        "/\\" => "\\land",
+        "\\/" => "\\lor",
+        "~" => "\\lnot",
+        "<=>" => "\\equiv",
+        "<=" => "\\leq",
+        ">=" => "\\geq",
+        "\\cup" => "\\union",
+        "\\cap" => "\\intersect",
+        "\\X" => "\\times",
+        _ => op,
+    }
+}
 fn postfix(op: &str) -> bool {
     matches!(op, "'" | "^+" | "^*" | "^#")
 }
@@ -674,8 +697,29 @@ impl Parser {
         self.parse_bin(0)
     }
 
+    /// SANY's parse error for two operators with nothing to tell which binds tighter.
+    fn conflict<T>(&self, a: &Tok, b: &str) -> R<T> {
+        Err(Box::new(Fail::Tla(TlaError {
+            msg: format!(
+                "***Parse Error***\n  Precedence conflict between ops {} in block line {}, col {} to line {}, col {} of module {} and {}.",
+                sany_name(&a.v),
+                a.line,
+                a.col,
+                a.line,
+                a.ec,
+                self.module,
+                sany_name(b)
+            ),
+            loc: Some([a.line, a.col, self.peek().line, self.peek().ec]),
+            module: Some(self.module.clone()),
+            kind: "parse",
+        })))
+    }
+
     fn parse_bin(&mut self, min_prec: i32) -> R<Node> {
         let mut left = self.parse_prefix()?;
+        // the infix operator applied last at this level, with its precedence range
+        let mut prev: Option<(Tok, (i32, i32))> = None;
         loop {
             let t = self.peek().clone();
             if t.t != T::Op {
@@ -685,23 +729,24 @@ impl Parser {
                 Some(i) => i,
                 None => break,
             };
+            // SANY's rule for an infix operator after another whose precedence range overlaps its own:
+            // only a left-associative operator may follow itself (`a + b + c`; not `a = b = c`,
+            // `a \cup b \cap c` or `A /\ B \/ C`, where neither grouping is preferred)
+            if let Some((p, (lo, hi))) = &prev {
+                if info.0 <= *hi && info.1 >= *lo && !(p.v == t.v && left_assoc(&t.v)) {
+                    return self.conflict(p, &t.v);
+                }
+            }
             if info.0 < min_prec {
                 break;
             }
             self.next()?;
+            prev = Some((t.clone(), info));
             let op = &*t.v;
             // SANY's second conflict rule: unary minus (12-12) as the right operand of an infix operator
             // that binds tighter (`a * -b`, `2 ^ -x`, `s \o -t`).  Other prefix operators are accepted there.
             if info.0 > 12 && self.isop("-") {
-                return Err(Box::new(Fail::Tla(TlaError {
-                    msg: format!(
-                        "***Parse Error***\n  Precedence conflict between ops {} in block line {}, col {} to line {}, col {} of module {} and -..",
-                        t.v, t.line, t.col, t.line, t.ec, self.module
-                    ),
-                    loc: Some([t.line, t.col, self.peek().line, self.peek().ec]),
-                    module: Some(self.module.clone()),
-                    kind: "parse",
-                })));
+                return self.conflict(&t, "-.");
             }
             let (bl, bc) = (left.loc[0], left.loc[1]);
             if op == "\\X" {
@@ -716,7 +761,7 @@ impl Parser {
             let right = self.parse_bin(info.1 + 1)?;
             match fixed(op) {
                 Some(f) if f == K::And || f == K::Or => {
-                    if left.is_k(f) && !left.junction && !left.paren {
+                    if left.is_k(f) && !left.junction && !left.paren && left.wraps.is_empty() {
                         if let E::Op(_, a) = &mut left.e {
                             a.push(right);
                         }
@@ -738,21 +783,33 @@ impl Parser {
             if let Some(info) = prefix(&t.v) {
                 self.next()?;
                 let arg = self.parse_bin(info.1 + 1)?;
+                // SANY rejects a postfix operator (15-15) on the operand of a prefix operator whose range
+                // reaches it (`[]x'`, `UNCHANGED x'`); the block it names is the postfix operator's
+                if info.1 >= 15 && !arg.paren {
+                    let post: Option<Rc<str>> = match &arg.e {
+                        E::Op(K::Prime, _) => Some("'".into()),
+                        E::App { name: n, args, .. } if args.len() == 1 && postfix(&n.to_string()) => Some(n.to_string().into()),
+                        _ => None,
+                    };
+                    if let Some(op) = post {
+                        let mut at = t.clone();
+                        (at.line, at.ec) = (arg.loc[2], arg.loc[3]);
+                        at.col = at.ec + 1 - op.len() as u32;
+                        return self.conflict(&at, &op);
+                    }
+                }
                 // SANY rejects a prefix operator followed by an infix operator of overlapping precedence
                 // (e.g. `SUBSET S \cup T`, `[]x = 1`): neither grouping is preferred.
                 let nt = self.peek().clone();
                 if nt.t == T::Op {
                     if let Some((lo2, hi2)) = infix(&nt.v) {
                         if lo2 <= info.1 && hi2 >= info.0 {
-                            return Err(Box::new(Fail::Tla(TlaError {
-                                msg: format!(
-                                    "***Parse Error***\n  Precedence conflict between ops {} in block line {}, col {} to line {}, col {} of module {} and {}.",
-                                    t.v, t.line, t.col, t.line, t.ec, self.module, nt.v
-                                ),
-                                loc: Some([t.line, t.col, nt.line, nt.ec]),
-                                module: Some(self.module.clone()),
-                                kind: "parse",
-                            })));
+                            // (SANY's name for the prefix minus is `-.`)
+                            let mut pt = t.clone();
+                            if &*pt.v == "-" {
+                                pt.v = "-.".into();
+                            }
+                            return self.conflict(&pt, &nt.v);
                         }
                     }
                 }
@@ -886,9 +943,7 @@ impl Parser {
         let kind = if bullet == "/\\" { K::And } else { K::Or };
         if items.len() == 1 {
             let mut it = items.pop().unwrap();
-            if it.is_k(K::And) || it.is_k(K::Or) {
-                it.junction = true;
-            }
+            it.wraps.insert(0, Wrap::Bullet);
             return Ok(it);
         }
         let mut n = self.mk_t(&first, E::Op(kind, items));
@@ -984,9 +1039,7 @@ impl Parser {
                 let mut e = self.parse_expr()?;
                 self.js.pop();
                 self.expect_op(")")?;
-                if e.is_k(K::And) || e.is_k(K::Or) {
-                    e.paren = true;
-                }
+                e.paren = true;
                 return Ok(e);
             }
             "/\\" | "\\/" => return self.parse_junction(&t.v),
@@ -1087,45 +1140,57 @@ impl Parser {
             self.next()?;
             args = self.parse_args()?;
         }
-        // label:  lab:: expr
+        // label:  lab:: expr,  lab(x, y):: expr
         if self.isop("::") {
+            let mut ps = vec![];
+            for a in &args {
+                match &a.e {
+                    E::App { name, args, sel: None, .. } if args.is_empty() => ps.push(*name),
+                    _ => return self.fail("Expected an identifier as label parameter"),
+                }
+            }
             self.next()?;
-            return self.parse_expr();
+            let mut e = self.parse_expr()?;
+            e.wraps.insert(0, Wrap::Label(name(&nm), ps));
+            return Ok(e);
         }
-        // instance path: A!B(x)!C, and subexpression selectors Op!2, Op!<<, Op!(x)
-        let mut sel: Option<Vec<Sel>> = None;
+        // instance path A!B(x)!C and subexpression selectors Op!lab(x), Op!2, Op!<<, Op!>>, Op!@, Op!:, Op!(x):
+        // which is which is decided by name resolution
+        let mut sel = vec![Sel { k: SelK::Name(name(&nm)), nargs: args.len() }];
+        let mut names = true; // only names so far
         while self.isop("!") {
             let n1 = self.peek_at(1).clone();
-            let n2 = self.peek_at(2).clone();
-            let n2_paren = is_op(&n2, "(");
-            let c1 = n1.t == T::Id
+            let n2_paren = is_op(self.peek_at(2), "(");
+            let fixed = n1.t == T::Num || (n1.t == T::Op && matches!(&*n1.v, "<<" | ">>" | ":" | "@" | "("));
+            let named = n1.t == T::Id
                 || (n1.t == T::Op && infix(&n1.v).is_some() && ((&*n1.v != "<" && &*n1.v != ":>") || n2_paren))
                 || (n1.t == T::Op && (&*n1.v == "-." || (postfix(&n1.v) && &*n1.v != "'")) && n2_paren);
-            if sel.is_none() && c1 && !is_op(&n1, "<<") {
-                self.next()?;
-                let part = self.next()?;
-                nm.push('!');
-                nm.push_str(&part.v);
-                if self.isop("(") {
-                    self.next()?;
-                    let more = self.parse_args()?;
-                    args.extend(more);
-                }
-            } else if n1.t == T::Num || (n1.t == T::Op && matches!(&*n1.v, "<<" | ">>" | ":" | "@" | "(")) {
-                self.next()?;
-                let s1 = self.next()?;
-                let item = if &*s1.v == "(" && s1.t == T::Op {
-                    Sel::Args(self.parse_args()?)
-                } else if s1.t == T::Num {
-                    Sel::Num(s1.n)
-                } else {
-                    Sel::Sym(s1.v.clone())
-                };
-                sel.get_or_insert_with(Vec::new).push(item);
-            } else {
+            if !fixed && !named {
                 break;
             }
+            self.next()?;
+            let s = self.next()?;
+            let k = match &*s.v {
+                _ if s.t == T::Num => SelK::Num(s.n),
+                _ if !fixed => SelK::Name(name(&s.v)),
+                "<<" => SelK::Left,
+                ">>" => SelK::Right,
+                ":" => SelK::Colon,
+                "@" => SelK::At,
+                _ => SelK::Args,
+            };
+            names = names && !fixed;
+            if names {
+                nm.push('!');
+                nm.push_str(&s.v);
+            }
+            let n0 = args.len();
+            if fixed && &*s.v == "(" || !fixed && self.eat_op("(")? {
+                args.extend(self.parse_args()?);
+            }
+            sel.push(Sel { k, nargs: args.len() - n0 });
         }
+        let sel = if sel.len() > 1 { Some(sel) } else { None };
         Ok(self.mk_t(&t, E::App { name: name(&nm), args, sel, r: Cell::new(Res::None), implicit: false }))
     }
 
@@ -1189,7 +1254,7 @@ impl Parser {
                 self.js.pop();
                 self.expect_kw("IN")?;
                 let body = self.parse_expr()?;
-                Ok(self.mk_t(t, E::Let { defs, body: Box::new(body) }))
+                Ok(self.mk_t(t, E::Let { defs: defs.leak(), body: Box::leak(Box::new(body)) }))
             }
             "CHOOSE" => {
                 self.next()?;

@@ -102,10 +102,21 @@ pub fn state_text(model: &Model, s: &StateRef) -> String {
     }
     out
 }
+/// The Java stand-in announces itself as TLC 2.19 (the tla2tools 1.7.4 release), which names a step after
+/// the operator alone: `Run`. TLC since 1.8.0, which the `everystate` command follows, adds the arguments:
+/// `Run(TRUE)`. Either way the error trace and the edges of `-dump dot,actionlabels` use the same name.
+pub static TLC_2_19_NAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn action_args(a: &Action) -> &str {
+    if TLC_2_19_NAMES.load(std::sync::atomic::Ordering::Relaxed) {
+        ""
+    } else {
+        &a.params
+    }
+}
 pub fn action_label(a: Option<&Action>) -> String {
     match a {
         None => "<Initial predicate>".to_string(),
-        Some(a) => format!("<{}{} line {}, col {} to line {}, col {} of module {}>", a.name, a.params, a.loc[0], a.loc[1], a.loc[2], a.loc[3], a.module),
+        Some(a) => format!("<{}{} line {}, col {} to line {}, col {} of module {}>", a.name, action_args(a), a.loc[0], a.loc[1], a.loc[2], a.loc[3], a.module),
     }
 }
 
@@ -151,10 +162,25 @@ pub(crate) fn exit_code(status: &str) -> i32 {
     }
 }
 
+/// TLC's exit status for the result of a run (EC.errorConstantToExitStatus).
+pub(crate) fn exit_of(res: &CheckResult) -> i32 {
+    if res.call_stack.is_some() {
+        return 75;
+    }
+    match res.code {
+        Some(2111) => 76,
+        // an assumption or postcondition that is false or cannot be evaluated
+        Some(2105 | 2404 | 2405 | 2780) => 10,
+        // TLC: a temporal counterexample completed during the search ends the run like an invariant violation
+        _ if res.finite => 12,
+        _ => exit_code(res.status),
+    }
+}
+
 fn arity1(a: &str) -> bool {
     matches!(
         a,
-        "-workers" | "-fp" | "-lncheck" | "-metadir" | "-seed" | "-depth" | "-fpmem" | "-coverage" | "-checkpoint" | "-maxSetSize" | "-fpbits" | "-userFile" | "-recover" | "-aril"
+        "-workers" | "-fp" | "-metadir" | "-seed" | "-depth" | "-fpmem" | "-coverage" | "-checkpoint" | "-maxSetSize" | "-fpbits" | "-userFile" | "-recover" | "-aril"
             | "-dfid" | "-suppressMessages" | "-messagesAsErrors" | "-inv" | "-invlevel" | "-postCondition" | "-teSpecOutDir"
     )
 }
@@ -308,31 +334,49 @@ impl Events for CliEvents<'_> {
         let rep = self.rep;
         match phase {
             "branches" => rep.msg(2212, 0, &format!("Implied-temporal checking--satisfiability problem has {} branches.", branches)),
-            "start" => {
-                if !rep.tool {
+            // "start": the check of the complete graph at the end; "current": a periodic check of the
+            // graph of the `distinct` states expanded so far (TLC prints no progress line before that
+            // one); "off": -lncheck off, the end of the search without a check
+            "start" | "current" | "off" => {
+                if !rep.tool && phase != "current" {
                     rep.msg(
                         2200,
                         0,
                         &format!("Progress({}) at {}: {} states generated, {} distinct states found, 0 states left on queue.", depth, rep.now(), commas(generated as f64), commas(distinct as f64)),
                     );
                 }
-                rep.msg(
-                    2192,
-                    0,
-                    &format!(
-                        "Checking {}temporal properties for the complete state space with {} total distinct states at ({})",
-                        if branches > 1 { format!("{} branches of ", branches) } else { String::new() },
-                        distinct as usize * branches,
-                        rep.now()
-                    ),
-                );
+                if phase != "off" {
+                    rep.msg(
+                        2192,
+                        0,
+                        &format!(
+                            "Checking {}temporal properties for the {} state space with {} total distinct states at ({})",
+                            if branches > 1 { format!("{} branches of ", branches) } else { String::new() },
+                            if phase == "start" { "complete" } else { "current" },
+                            distinct as usize * branches,
+                            rep.now()
+                        ),
+                    );
+                }
             }
             _ => rep.msg(2267, 0, &format!("Finished checking temporal properties in 00s at {}", rep.now())),
         }
     }
 }
 
-const USAGE: &str = concat!("fasttlc ", env!("CARGO_PKG_VERSION"), " - a TLA+ model checker (TLC-compatible command line)\n\nUsage: fasttlc [options] SPEC[.tla]\n\n  -config FILE        configuration file (default: SPEC.cfg)\n  -deadlock           do not check for deadlock\n  -simulate [num=N][,file=PREFIX]   random simulation: generate N behaviors instead of all states\n                      (without num=N it runs until an error is found; with -json the default is 1000)\n  -depth N            simulation: maximal length of a behavior (default 100)\n  -seed N, -aril N    simulation: seed of the random choices (the same seed repeats the run)\n  -tool               machine-readable output (TLC's -tool message framing)\n  -dump [dot[,actionlabels]] FILE   write the reachable state graph\n  -json               print a single JSON result object instead of TLC-style output\n  -workers N|auto     search with N threads (auto: one per core); the result is the same as with 1\n  -fp N, -lncheck S, -metadir DIR, ...   accepted for compatibility\n\n       fasttlc conform [options] -trace TRACE SPEC[.tla]\n\n  checks that a recorded run of the real system (JSON Lines) is a behaviour of the spec;\n  exit status 0 conforms, 20 does not conform (see: fasttlc conform -help)\n\nExit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error, 151 config error.\n");
+const USAGE: &str = concat!("fasttlc ", env!("CARGO_PKG_VERSION"), " - a TLA+ model checker (TLC-compatible command line)\n\nUsage: fasttlc [options] SPEC[.tla]\n\n  -config FILE        configuration file (default: SPEC.cfg)\n  -deadlock           do not check for deadlock\n  -simulate [num=N][,file=PREFIX]   random simulation: generate N behaviors instead of all states\n                      (without num=N it runs until an error is found; with -json the default is 1000)\n  -depth N            simulation: maximal length of a behavior (default 100)\n  -seed N, -aril N    simulation: seed of the random choices (the same seed repeats the run)\n  -tool               machine-readable output (TLC's -tool message framing)\n  -dump [dot[,actionlabels]] FILE   write the reachable state graph\n  -json               print a single JSON result object instead of TLC-style output\n  -workers N|auto     search with N threads (auto: one per core); the result is the same as with 1\n  -store sqlite:FILE  keep the states found in the SQLite database FILE instead of in memory\n                      (one worker; needs a build with the sqlite feature)\n  -lncheck default|final|off   when temporal properties are checked: during the search and at the\n                      end (default), at the end only (final), never (off)\n  -fp N, -metadir DIR, ...   accepted for compatibility\n\n       fasttlc conform [options] -trace TRACE SPEC[.tla]\n\n  checks that a recorded run of the real system (JSON Lines) is a behaviour of the spec;\n  exit status 0 conforms, 20 does not conform (see: fasttlc conform -help)\n\nExit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error, 151 config error.\n");
+
+/// `-store sqlite:FILE`: the provider that keeps the states in that database.
+#[cfg(feature = "sqlite")]
+fn open_store(file: &str) -> Result<Box<dyn crate::store::StateStore>, String> {
+    // EVERYSTATE_STORE_CHUNK: bytes per chunk (test hook)
+    let chunk = std::env::var("EVERYSTATE_STORE_CHUNK").ok().and_then(|v| v.parse().ok());
+    Ok(Box::new(crate::store::sql::File::open(file, chunk)?))
+}
+#[cfg(not(feature = "sqlite"))]
+fn open_store(_: &str) -> Result<Box<dyn crate::store::StateStore>, String> {
+    Err("this build has no SQLite state store".into())
+}
 
 /// The number of cores, which is what `-workers auto` means.
 fn cores() -> usize {
@@ -387,12 +431,12 @@ pub fn file_resolver(host: HostRef, dirs: Vec<String>, parsed: Rc<RefCell<Vec<St
 }
 
 pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 {
-    // `fasttlc conform ...`: trace conformance (a lone `conform` is still the spec conform.tla)
+    // `everystate conform ...`: trace conformance (a lone `conform` is still the spec conform.tla)
     if argv.len() > 1 && argv[0] == "conform" {
         return crate::conform::run_cli(&argv[1..], host, library_paths);
     }
     if argv.first().map(|a| a == "pcal").unwrap_or(false) {
-        // `fasttlc pcal [options] File`: the PlusCal translator
+        // `everystate pcal [options] File`: the PlusCal translator
         return crate::pcal::trans::run(&argv[1..], host);
     }
     let mut spec: Option<String> = None;
@@ -400,7 +444,15 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     let (mut deadlock, mut tool, mut json) = (true, false, false);
     let mut dump: Option<Dump> = None;
     let mut workers: usize = 1;
+    // EVERYSTATE_LNCHECK_FIRST: the number of expanded states at the first periodic liveness check (test hook)
+    let mut lncheck = match std::env::var("EVERYSTATE_LNCHECK_FIRST").ok().and_then(|v| v.parse::<usize>().ok()) {
+        Some(first) => LnCheck::Periodic { first },
+        None => LnCheck::default(),
+    };
     let mut sim = crate::simulate::SimArgs::default();
+    // -store sqlite:FILE: the database the states are kept in; None = memory
+    let mut store_file: Option<String> = None;
+    let mut ignored: Vec<&str> = vec![];
     let mut i = 0;
     while i < argv.len() {
         let a = argv[i].as_str();
@@ -430,6 +482,35 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
                 i += 1;
                 config = argv.get(i).cloned();
             }
+            "-lncheck" => {
+                // TLC (TLC.java, TLCGlobals.doLiveness): the value is lower-cased; final and seqfinal check
+                // the temporal properties at the end only, off not at all, and every other word is the
+                // default without a complaint.
+                i += 1;
+                match argv.get(i).map(|s| s.to_lowercase()).as_deref() {
+                    Some("final") | Some("seqfinal") => lncheck = LnCheck::Final,
+                    Some("off") => lncheck = LnCheck::Off,
+                    Some(_) => {}
+                    None => {
+                        host.print("Error: Error: expect a strategy such as final for -lncheck option.\n");
+                        return 1;
+                    }
+                }
+            }
+            "-store" => {
+                i += 1;
+                store_file = match argv.get(i).map(|s| s.as_str()) {
+                    Some(f) if f.len() > 7 && f.starts_with("sqlite:") && cfg!(feature = "sqlite") => Some(f[7..].to_string()),
+                    Some(f) if f.starts_with("sqlite:") && !cfg!(feature = "sqlite") => {
+                        host.print("Error: Error: this build has no SQLite state store (build it with: cargo build --release --features sqlite).\n");
+                        return 1;
+                    }
+                    _ => {
+                        host.print("Error: Error: expect sqlite:FILE for -store option.\n");
+                        return 1;
+                    }
+                };
+            }
             "-deadlock" => deadlock = false,
             "-cdot" | "-Dtlc2.tool.impl.Tool.cdot=true" => crate::eval::CDOT.store(true, std::sync::atomic::Ordering::Relaxed),
             "-tool" => tool = true,
@@ -444,7 +525,10 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
                     dump = Some(Dump { file: x, dot: false, opts: String::new() });
                 }
             }
-            "-dumpTrace" | "-loadTrace" => i += 2,
+            "-dumpTrace" | "-loadTrace" => {
+                ignored.push(a);
+                i += 2;
+            }
             "-simulate" | "-generate" | "-depth" | "-seed" | "-aril" => {
                 if let Err(e) = sim.parse(argv, &mut i) {
                     host.print(&format!("{}\n", e));
@@ -460,8 +544,27 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
                 host.print(&format!("fasttlc {}\n", VERSION));
                 return 0;
             }
+            // TLC options that change what is checked or reported, and are not implemented
+            "-continue" | "-difftrace" | "-view" => ignored.push(a),
+            "-dfid" | "-recover" | "-inv" | "-invlevel" | "-postCondition" => {
+                ignored.push(a);
+                i += 1;
+            }
             _ if arity1(a) => i += 1,
-            _ if a.starts_with('-') => {}
+            // TLC options without an effect on the result here, and Java's own options from the stand-in
+            "-cleanup" | "-nowarning" | "-terse" | "-gzip" | "-debug" | "-noGenerateSpecTE" | "-noGenerateSpecTEBin" => {}
+            _ if a.eq_ignore_ascii_case("-noTE") || a.eq_ignore_ascii_case("-noTEBin") => {}
+            "-debugger" => {
+                if argv.get(i + 1).is_some_and(|x| x.starts_with("nosuspend") || x.starts_with("port")) {
+                    i += 1;
+                }
+            }
+            _ if a.starts_with("-D") || a.starts_with("-X") => {}
+            _ if a.starts_with('-') => {
+                host.print(&format!("Error: Error: unrecognized option: {}\n", a));
+                host.print(USAGE);
+                return 1;
+            }
             _ => {
                 if let Some(s) = &spec {
                     host.print(&format!("Error: more than one input files: {} and {}\n", s, a));
@@ -479,6 +582,19 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             return 1;
         }
     };
+    if !json {
+        for o in &ignored {
+            let what = match *o {
+                "-continue" => "the check stops at the first violation",
+                "-difftrace" => "traces print every variable in every state",
+                "-dumpTrace" | "-loadTrace" => "no trace file is written or read",
+                "-recover" => "the check starts from the initial states",
+                "-dfid" => "the search is breadth-first",
+                _ => "it has no effect",
+            };
+            host.print(&format!("Warning: the option {} is not supported by fasttlc: {}.\n", o, what));
+        }
+    }
     let spec_path = if spec.ends_with(".tla") { spec.clone() } else { format!("{}.tla", spec) };
     let cwd = host.cwd();
     let dir = dirname(&path_resolve(&cwd, &spec_path));
@@ -502,7 +618,15 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     // -workers N: the worker threads build their own copy of the model from what is read here
     // (simulation runs on one thread, whatever the number of workers asked for)
     let sim = sim.options(json, host.now_ms());
-    let workers = if cfg!(target_arch = "wasm32") || sim.is_some() { 1 } else { workers };
+    // -store: a store is read and written by one thread, in state order; simulation keeps no states
+    let mut notes: Vec<&str> = vec![];
+    if store_file.is_some() && sim.is_some() {
+        store_file = None;
+        notes.push("Note: -simulate keeps no states, so the state store (-store) is not used.");
+    } else if store_file.is_some() && workers > 1 {
+        notes.push("Note: with a state store (-store) the search runs on one worker; -workers is not used.");
+    }
+    let workers = if cfg!(target_arch = "wasm32") || sim.is_some() || store_file.is_some() { 1 } else { workers };
     crate::eval::WORKERS.store(workers, std::sync::atomic::Ordering::Relaxed);
     let sources: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(vec![]));
     let cfg_text: RefCell<String> = RefCell::new(String::new());
@@ -549,6 +673,11 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
                     VERSION
                 ),
             ),
+        }
+    }
+    if !json {
+        for n in &notes {
+            rep.plain(n);
         }
     }
     let setup: R<Model> = (|| {
@@ -619,7 +748,22 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     }
     let mut events = CliEvents { rep: &rep, json, first: true };
     let par = par_config(workers, &root_name, cfg_text.take(), sources.take());
-    let (res, checker) = model_check(&model, CheckOptions { check_deadlock: deadlock && model.check_deadlock, record_graph: dump.is_some(), par }, &mut events);
+    let store = match store_file.as_deref().map(open_store) {
+        None => None,
+        Some(Ok(s)) => Some(s),
+        Some(Err(e)) => {
+            let e = Fail::Tla(TlaError { msg: format!("The state store cannot be opened: {}", e), loc: None, module: None, kind: "config" });
+            if json {
+                host.print(&format!("{}\n", setup_error_json(&e).0));
+                return 151;
+            }
+            if let Fail::Tla(t) = &e {
+                rep.msg(1000, 1, &t.msg);
+            }
+            return finish(151);
+        }
+    };
+    let (res, checker) = model_check(&model, CheckOptions { check_deadlock: deadlock && model.check_deadlock, record_graph: dump.is_some(), lncheck, par, store }, &mut events);
     let first = events.first;
     if let Some(d) = &dump {
         if let Err(e) = write_dump(&model, &checker, d, &host) {
@@ -628,19 +772,13 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     }
     if json {
         host.print(&format!("{}\n", result_json(&model, &res, false)));
-        return exit_code(res.status);
+        return exit_of(&res);
     }
     if first {
         rep.msg(2189, 0, "Computing initial states...");
     }
     report(&rep, &model, &res, t0);
-    finish(if res.call_stack.is_some() {
-        75
-    } else if res.code == Some(2111) {
-        76
-    } else {
-        exit_code(res.status)
-    })
+    finish(exit_of(&res))
 }
 
 /// ALIAS: the text TLC prints for a trace state when the configuration names an alias
@@ -745,7 +883,11 @@ fn print_trace(rep: &Reporter, model: &Model, res: &CheckResult) {
                     _ => &t.state,
                 },
             };
-            let text = match alias_text(model, &t.state, nxt) {
+            // (TLCGet("level") in an ALIAS is the position of the state in the trace, as in TLC)
+            let level = model.ev.stats.level.replace(i as i64 + 1);
+            let alias = alias_text(model, &t.state, nxt);
+            model.ev.stats.level.set(level);
+            let text = match alias {
                 Ok(Some(x)) => x,
                 Ok(None) => state_text(model, &t.state),
                 Err((class, m)) => {
@@ -796,7 +938,7 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
         rep.msg(2199, 0, &format!("{} states generated, {} distinct states found, {} states left on queue.", res.generated, res.distinct, res.queue));
         rep.msg(2194, 0, &format!("The depth of the complete state graph search is {}.", res.depth));
         if let Some(o) = &res.outdegree {
-            if res.status == "ok" || rep.tool {
+            if res.status == "ok" || (rep.tool && !res.finite) {
                 rep.msg(
                     2268,
                     0,
@@ -840,6 +982,11 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
             rep.msg(2116, 1, "Temporal properties were violated.\n");
             rep.msg(2264, 1, "The following behavior constitutes a counter-example:\n");
             print_trace(rep, model, res);
+            if res.finite {
+                // found during the search: the behaviour ends in its last state (TLC prints no stuttering line)
+                summary();
+                return;
+            }
             let n = res.trace.as_ref().map_or(0, |t| t.len());
             let la = action_label(res.loop_action.map(|a| &model.actions[a]));
             match res.loop_to {
@@ -889,6 +1036,11 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
         rep.msg(2121, 1, "The behavior up to this point is:");
         print_trace(rep, model, res);
     }
+    if let Some(a) = &res.also {
+        rep.msg(2116, 1, "Temporal properties were violated.\n");
+        rep.msg(2264, 1, "The following behavior constitutes a counter-example:\n");
+        print_trace(rep, model, a);
+    }
     if let Some(cs) = &res.call_stack {
         rep.msg(2103, 1, &format!("The error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n{}", cs));
     }
@@ -898,28 +1050,27 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
 }
 
 fn write_dump(model: &Model, checker: &Checker, dump: &Dump, host: &HostRef) -> Result<(), String> {
-    let n_states = checker.state_count();
+    // (one state at a time: with a state store they are not in memory)
+    let n = checker.state_count();
     if !dump.dot {
         let mut out = String::new();
-        for i in 0..n_states {
-            let s = checker.state_at(i);
-            out += &format!("State {}:\n{}\n", i + 1, state_text(model, &s));
+        for i in 0..n {
+            out += &format!("State {}:\n{}\n", i + 1, state_text(model, &checker.state_at(i)));
         }
         let file = if dump.file.ends_with(".dump") { dump.file.clone() } else { format!("{}.dump", dump.file) };
         return host.write_file(&file, out.as_bytes());
     }
     let labels = dump.opts.contains("actionlabels");
     let esc = |s: &str| -> String { s.replace('\\', "\\\\").replace('"', "\\\"").trim().replace('\n', "\\n") };
-    let mut ids: Vec<String> = Vec::with_capacity(n_states);
-    for i in 0..n_states {
-        let s = checker.state_at(i);
-        ids.push((crate::tshash::fingerprint(checker, &s).map_err(|_| "cannot fingerprint a state".to_string())?).to_string());
+    let mut ids: Vec<String> = Vec::with_capacity(n);
+    for i in 0..n {
+        ids.push((crate::tshash::fingerprint(checker, &checker.state_at(i)).map_err(|_| "cannot fingerprint a state".to_string())?).to_string());
     }
     let mut lines: Vec<String> = vec!["strict digraph DiskGraph {".into(), "nodesep=0.35;".into(), "subgraph cluster_graph {".into(), "color=\"white\";".into()];
     // ranks: level -> state ids in insertion order
     let mut ranks: Vec<(u32, Vec<usize>)> = vec![];
     let rank = |i: usize, ranks: &mut Vec<(u32, Vec<usize>)>| {
-        let l = checker.level[i];
+        let l = checker.level_of(i);
         match ranks.iter_mut().find(|r| r.0 == l) {
             Some(r) => {
                 if !r.1.contains(&i) {
@@ -929,26 +1080,24 @@ fn write_dump(model: &Model, checker: &Checker, dump: &Dump, host: &HostRef) -> 
             None => ranks.push((l, vec![i])),
         }
     };
-    let mut written = vec![false; n_states];
+    let mut written = vec![false; n];
     for &i in &checker.inits {
         let i = i as usize;
-        let si = checker.state_at(i);
-        lines.push(format!("{} [label=\"{}\",style = filled]", ids[i], esc(&state_text(model, &si))));
+        lines.push(format!("{} [label=\"{}\",style = filled]", ids[i], esc(&state_text(model, &checker.state_at(i)))));
         written[i] = true;
         rank(i, &mut ranks);
     }
-    for s in 0..n_states {
+    for s in 0..n {
         let empty: Vec<u32> = vec![];
         let (su, sa) = (checker.succ.get(s).unwrap_or(&empty), checker.succ_act.get(s).unwrap_or(&empty));
         for j in 0..su.len() {
             let t = su[j] as usize;
             let a = &model.actions[sa[j] as usize];
-            lines.push(format!("{} -> {} [label=\"{}\",color=\"black\",fontcolor=\"black\"];", ids[s], ids[t], if labels { esc(&a.name) } else { String::new() }));
+            lines.push(format!("{} -> {} [label=\"{}\",color=\"black\",fontcolor=\"black\"];", ids[s], ids[t], if labels { esc(&format!("{}{}", a.name, action_args(a))) } else { String::new() }));
             rank(s, &mut ranks);
             if !written[t] {
                 written[t] = true;
-                let st = checker.state_at(t);
-                lines.push(format!("{} [label=\"{}\"];", ids[t], esc(&state_text(model, &st))));
+                lines.push(format!("{} [label=\"{}\"];", ids[t], esc(&state_text(model, &checker.state_at(t)))));
             }
         }
     }
@@ -965,7 +1114,7 @@ fn write_dump(model: &Model, checker: &Checker, dump: &Dump, host: &HostRef) -> 
 /// Emulates `java ... tla2sany.xml.XMLExporter [-o] [-I dir] SPEC`: a minimal XML description of the
 /// root module (variables, definitions and their levels), enough for tools that only need the symbol table.
 pub fn run_xml_exporter(argv: &[String], host: HostRef, library_paths: &[String], quiet: bool) -> i32 {
-    let mut spec: Option<String> = None;
+    let mut specs: Vec<String> = vec![];
     let mut libs: Vec<String> = vec![];
     let mut i = 0;
     while i < argv.len() {
@@ -974,28 +1123,34 @@ pub fn run_xml_exporter(argv: &[String], host: HostRef, library_paths: &[String]
             if let Some(d) = argv.get(i) {
                 libs.push(d.clone());
             }
+        } else if quiet && matches!(argv[i].as_str(), "-suppressMessages" | "-messagesAsErrors") {
+            i += 1;
         } else if !argv[i].starts_with('-') {
-            spec = Some(argv[i].clone());
+            specs.push(argv[i].clone());
         }
         i += 1;
     }
-    let out = |s: &str| {
-        if !quiet {
-            host.print(s);
+    if specs.is_empty() {
+        host.print(if quiet { "At least 1 filename is required.\nTry 'SANY -help' for more information.\n" } else { "Usage: XMLExporter [-o] [-I dir] SPEC\n" });
+        return 1;
+    }
+    // SANY (`quiet`: no XML) checks every file it is given, in order, and stops at the first with an error
+    let first = if quiet { 0 } else { specs.len() - 1 };
+    for spec in &specs[first..] {
+        let code = xml_export(spec, &host, &libs, library_paths, quiet);
+        if code != 0 {
+            return code;
         }
-    };
-    let spec = match spec {
-        Some(s) => s,
-        None => {
-            out("Usage: XMLExporter [-o] [-I dir] SPEC\n");
-            return 1;
-        }
-    };
-    let spec_path = if spec.ends_with(".tla") { spec.clone() } else { format!("{}.tla", spec) };
+    }
+    0
+}
+
+fn xml_export(spec: &str, host: &HostRef, libs: &[String], library_paths: &[String], quiet: bool) -> i32 {
+    let spec_path = if spec.ends_with(".tla") { spec.to_string() } else { format!("{}.tla", spec) };
     let dir = dirname(&path_resolve(&host.cwd(), &spec_path));
     let root_name = basename(&spec_path, ".tla").to_string();
     let mut dirs = vec![dir];
-    dirs.extend(libs);
+    dirs.extend(libs.iter().cloned());
     dirs.extend(library_paths.iter().cloned());
     let resolve = file_resolver(host.clone(), dirs, Rc::new(RefCell::new(vec![])));
     let mut loader = Loader::new(resolve, build_stdlib());
@@ -1009,12 +1164,12 @@ pub fn run_xml_exporter(argv: &[String], host: HostRef, library_paths: &[String]
             for v in &root.vars {
                 uid += 1;
                 refs += &format!("<OpDeclNodeRef><UID>{}</UID></OpDeclNodeRef>", uid);
-                entries += &format!("<entry><UID>{}</UID><OpDeclNode><uniquename>{}</uniquename><level>1</level><arity>0</arity><kind>3</kind></OpDeclNode></entry>", uid, esc(&v.name.to_string()));
+                entries += &format!("<entry><UID>{}</UID><OpDeclNode><level>1</level><uniquename>{}</uniquename><arity>0</arity><kind>3</kind></OpDeclNode></entry>", uid, esc(&v.name.to_string()));
             }
             for c in &root.consts {
                 uid += 1;
                 refs += &format!("<OpDeclNodeRef><UID>{}</UID></OpDeclNodeRef>", uid);
-                entries += &format!("<entry><UID>{}</UID><OpDeclNode><uniquename>{}</uniquename><level>0</level><arity>{}</arity><kind>2</kind></OpDeclNode></entry>", uid, esc(&c.name.to_string()), c.arity);
+                entries += &format!("<entry><UID>{}</UID><OpDeclNode><level>0</level><uniquename>{}</uniquename><arity>{}</arity><kind>2</kind></OpDeclNode></entry>", uid, esc(&c.name.to_string()), c.arity);
             }
             for (nm, sym) in &root.syms.items {
                 if let Sym::Def(d) = sym {
@@ -1024,15 +1179,18 @@ pub fn run_xml_exporter(argv: &[String], host: HostRef, library_paths: &[String]
                     uid += 1;
                     refs += &format!("<UserDefinedOpKindRef><UID>{}</UID></UserDefinedOpKindRef>", uid);
                     entries += &format!(
-                        "<entry><UID>{}</UID><UserDefinedOpKind><uniquename>{}</uniquename><level>{}</level><arity>{}</arity></UserDefinedOpKind></entry>",
+                        "<entry><UID>{}</UID><UserDefinedOpKind><level>{}</level><uniquename>{}</uniquename><arity>{}</arity></UserDefinedOpKind></entry>",
                         uid,
-                        esc(&nm.to_string()),
                         def_level(d),
+                        esc(&nm.to_string()),
                         d.params.len()
                     );
                 }
             }
-            out(&format!(
+            if quiet {
+                return 0;
+            }
+            host.print(&format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<modules><RootModule>{}</RootModule><context><entry><UID>1</UID><ModuleNode><uniquename>{}</uniquename>{}</ModuleNode></entry>{}</context></modules>\n",
                 esc(&root_name),
                 esc(&root_name),
@@ -1046,15 +1204,16 @@ pub fn run_xml_exporter(argv: &[String], host: HostRef, library_paths: &[String]
                 Fail::Tla(t) => t.msg.clone(),
                 _ => "error".to_string(),
             };
-            out(&format!("{}\n*** Errors: 1\n", msg));
+            host.print(&format!("{}\n*** Errors: 1\n", msg));
             1
         }
     }
 }
 
 /// Emulates the `java` command line of the TLA+ tools, so that scripts which shell out to
-/// `java -cp tla2tools.jar tlc2.TLC ...` can run on fasttlc unchanged.
+/// `java -cp tla2tools.jar tlc2.TLC ...` can run on everystate unchanged.
 pub fn run_java_shim(argv: &[String], host: HostRef) -> i32 {
+    TLC_2_19_NAMES.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut libs: Vec<String> = vec![];
     let mut i = 0;
     while i < argv.len() {
@@ -1065,6 +1224,15 @@ pub fn run_java_shim(argv: &[String], host: HostRef) -> i32 {
             crate::eval::CDOT.store(true, std::sync::atomic::Ordering::Relaxed);
         } else if a == "-cp" || a == "-classpath" || a == "-jar" {
             i += 1;
+        } else if a == "-version" || a == "--version" {
+            // what a tool asks before it runs a jar: Java answers -version on stderr, --version on stdout
+            let line = format!("openjdk version \"21\" (fasttlc {} standing in for java)\n", env!("CARGO_PKG_VERSION"));
+            if a == "-version" {
+                eprint!("{}", line);
+            } else {
+                host.print(&line);
+            }
+            return 0;
         } else if !a.starts_with('-') {
             break;
         }

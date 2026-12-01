@@ -468,7 +468,219 @@ pub(crate) fn java_format(template: &str, params: &[String]) -> R<String> {
     Ok(out)
 }
 
-// ---- TLC's binary value format (tlc2.value.ValueOutputStream / ValueInputStream), uncompressed ----
+// ---- gzip (RFC 1952, with deflate of RFC 1951): TLC writes its binary value files compressed ----
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
+        }
+    }
+    !c
+}
+/// `data` as a gzip file. The blocks are stored, not compressed: every gzip reader takes them, TLC's too.
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut o = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+    let mut blocks = data.chunks(0xffff).peekable();
+    if blocks.peek().is_none() {
+        o.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    }
+    while let Some(b) = blocks.next() {
+        o.push(blocks.peek().is_none() as u8);
+        o.extend_from_slice(&(b.len() as u16).to_le_bytes());
+        o.extend_from_slice(&(!(b.len() as u16)).to_le_bytes());
+        o.extend_from_slice(b);
+    }
+    o.extend_from_slice(&crc32(data).to_le_bytes());
+    o.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    o
+}
+/// The contents of a gzip file: its members one after the other, as java.util.zip.GZIPInputStream
+/// reads them (bytes after a member that do not start another one are ignored).
+fn gunzip(b: &[u8]) -> Result<Vec<u8>, String> {
+    let bad = |what: &str| format!("not in GZIP format ({})", what);
+    let mut out = vec![];
+    let mut p = 0;
+    loop {
+        if b.len() < p + 10 || b[p] != 0x1f || b[p + 1] != 0x8b {
+            return if p == 0 { Err(bad("no gzip header")) } else { Ok(out) };
+        }
+        if b[p + 2] != 8 {
+            return Err(bad("unknown compression method"));
+        }
+        let flags = b[p + 3];
+        p += 10;
+        if flags & 4 != 0 {
+            let n = b.get(p..p + 2).ok_or_else(|| bad("truncated header"))?;
+            p += 2 + u16::from_le_bytes([n[0], n[1]]) as usize;
+        }
+        for bit in [8, 16] {
+            // file name, comment: zero-terminated
+            if flags & bit != 0 {
+                p += b.get(p..).and_then(|r| r.iter().position(|&c| c == 0)).ok_or_else(|| bad("truncated header"))? + 1;
+            }
+        }
+        if flags & 2 != 0 {
+            p += 2;
+        }
+        let start = out.len();
+        let mut bits = Bits { b, p, buf: 0, n: 0 };
+        inflate(&mut bits, &mut out)?;
+        p = bits.p;
+        let t = b.get(p..p + 8).ok_or_else(|| bad("truncated trailer"))?;
+        if u32::from_le_bytes([t[0], t[1], t[2], t[3]]) != crc32(&out[start..]) || u32::from_le_bytes([t[4], t[5], t[6], t[7]]) != (out.len() - start) as u32 {
+            return Err("Corrupt GZIP trailer".into());
+        }
+        p += 8;
+    }
+}
+/// The bits of a deflate stream, least significant first.
+struct Bits<'a> {
+    b: &'a [u8],
+    p: usize,
+    buf: u32,
+    n: u32,
+}
+impl Bits<'_> {
+    fn take(&mut self, n: u32) -> Result<u32, String> {
+        while self.n < n {
+            self.buf |= (*self.b.get(self.p).ok_or("Unexpected end of ZLIB input stream")? as u32) << self.n;
+            self.p += 1;
+            self.n += 8;
+        }
+        let v = self.buf & ((1u32 << n) - 1);
+        self.buf >>= n;
+        self.n -= n;
+        Ok(v)
+    }
+}
+/// A canonical Huffman code: how many codes there are of each length, and the symbols in code order.
+struct Huffman {
+    count: [u16; 16],
+    symbol: Vec<u16>,
+}
+impl Huffman {
+    fn new(lengths: &[u8]) -> Huffman {
+        let mut count = [0u16; 16];
+        for &l in lengths {
+            count[l as usize] += 1;
+        }
+        count[0] = 0;
+        let mut offs = [0u16; 16];
+        for l in 1..16 {
+            offs[l] = offs[l - 1] + count[l - 1];
+        }
+        let mut symbol = vec![0u16; lengths.len()];
+        for (sym, &l) in lengths.iter().enumerate() {
+            if l != 0 {
+                symbol[offs[l as usize] as usize] = sym as u16;
+                offs[l as usize] += 1;
+            }
+        }
+        Huffman { count, symbol }
+    }
+    fn decode(&self, bits: &mut Bits) -> Result<usize, String> {
+        let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
+        for len in 1..16 {
+            code |= bits.take(1)? as i32;
+            let count = self.count[len] as i32;
+            if code - count < first {
+                return Ok(self.symbol[(index + code - first) as usize] as usize);
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        Err("invalid code in the compressed data".into())
+    }
+}
+fn inflate(bits: &mut Bits, out: &mut Vec<u8>) -> Result<(), String> {
+    const LEN_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+    const LEN_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+    const DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+    const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+    const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    let bad = || "invalid compressed data".to_string();
+    loop {
+        let last = bits.take(1)? == 1;
+        let (lit, dist) = match bits.take(2)? {
+            0 => {
+                // stored: the rest of the byte is skipped, then the length and its complement
+                (bits.buf, bits.n) = (0, 0);
+                let h = bits.b.get(bits.p..bits.p + 4).ok_or_else(bad)?;
+                let n = u16::from_le_bytes([h[0], h[1]]);
+                if n != !u16::from_le_bytes([h[2], h[3]]) {
+                    return Err(bad());
+                }
+                out.extend_from_slice(bits.b.get(bits.p + 4..bits.p + 4 + n as usize).ok_or_else(bad)?);
+                bits.p += 4 + n as usize;
+                if last {
+                    return Ok(());
+                }
+                continue;
+            }
+            1 => {
+                let mut l = [8u8; 288];
+                l[144..256].fill(9);
+                l[256..280].fill(7);
+                (Huffman::new(&l), Huffman::new(&[5u8; 30]))
+            }
+            2 => {
+                let (nlit, ndist, ncode) = (bits.take(5)? as usize + 257, bits.take(5)? as usize + 1, bits.take(4)? as usize + 4);
+                if nlit > 286 || ndist > 30 {
+                    return Err(bad());
+                }
+                let mut cl = [0u8; 19];
+                for &k in &ORDER[..ncode] {
+                    cl[k] = bits.take(3)? as u8;
+                }
+                let code = Huffman::new(&cl);
+                let mut l = vec![0u8; nlit + ndist];
+                let mut i = 0;
+                while i < l.len() {
+                    let (rep, v) = match code.decode(bits)? {
+                        s @ 0..=15 => (1, s as u8),
+                        16 if i > 0 => (3 + bits.take(2)? as usize, l[i - 1]),
+                        17 => (3 + bits.take(3)? as usize, 0),
+                        18 => (11 + bits.take(7)? as usize, 0),
+                        _ => return Err(bad()),
+                    };
+                    l.get_mut(i..i + rep).ok_or_else(bad)?.fill(v);
+                    i += rep;
+                }
+                (Huffman::new(&l[..nlit]), Huffman::new(&l[nlit..]))
+            }
+            _ => return Err(bad()),
+        };
+        loop {
+            match lit.decode(bits)? {
+                s @ 0..=255 => out.push(s as u8),
+                256 => break,
+                s @ 257..=285 => {
+                    let len = LEN_BASE[s - 257] as usize + bits.take(LEN_EXTRA[s - 257] as u32)? as usize;
+                    let d = dist.decode(bits)?;
+                    if d > 29 {
+                        return Err(bad());
+                    }
+                    let d = DIST_BASE[d] as usize + bits.take(DIST_EXTRA[d] as u32)? as usize;
+                    if d > out.len() || out.len() + len > 1 << 31 {
+                        return Err(bad());
+                    }
+                    for _ in 0..len {
+                        out.push(out[out.len() - d]);
+                    }
+                }
+                _ => return Err(bad()),
+            }
+        }
+        if last {
+            return Ok(());
+        }
+    }
+}
+
+// ---- TLC's binary value format (tlc2.value.ValueOutputStream / ValueInputStream) ----
 const K_BOOL: u8 = 0;
 const K_INT: u8 = 1;
 const K_STRING: u8 = 3;
@@ -808,6 +1020,59 @@ fn env_record(v: &Value, op: &str) -> R<Vec<(String, String)>> {
             )
         })
         .collect())
+}
+
+fn svg_point(x: i32, y: i32) -> Value {
+    make_record(&[str_id("x"), str_id("y")], vec![Value::Int(x as i64), Value::Int(y as i64)])
+}
+/// SVG!SVGElemToString: `[name, attrs, children, innerText]` as `<name attrs>innerText children</name>`.
+/// The text of every element becomes a string of its own, children before their parent, as in TLC
+/// (which is what the order of strings depends on).
+fn svg_elem(ev: &Evaluator, elem: &Value) -> R<Value> {
+    let elem = unlazy(ev, elem)?;
+    let r = match &elem {
+        Value::Record(r) => r,
+        v => return fail(format!("An SVG element must be a record. Value given is:\n{}", fmt(v))),
+    };
+    let field = |f: &str| match r.get(str_id(f)) {
+        Some(v) => unlazy(ev, v),
+        None => fail(format!("An SVG element must have the field {}:\n{}", f, fmt(&elem))),
+    };
+    let text = |f: &str| match field(f)? {
+        Value::Str(s) => Ok(str_of(s)),
+        v => fail(format!("The field {} of an SVG element must be a string, but it is:\n{}", f, fmt(&v))),
+    };
+    let name = text("name")?;
+    let mut o = format!("<{}", name);
+    match field("attrs")? {
+        Value::Record(attrs) => {
+            for (n, v) in attrs.names.iter().zip(&attrs.vals) {
+                match v {
+                    Value::Str(s) => o += &format!(" {}='{}'", str_of(*n).replace('_', "-"), str_of(*s)),
+                    v => return fail(format!("The attribute {} of an SVG element must be a string, but it is:\n{}", str_of(*n), fmt(v))),
+                }
+            }
+        }
+        Value::Tuple(t) if t.is_empty() => {}
+        v => return fail(format!("Was unable to convert element to a record: {}", fmt(&v))),
+    }
+    o.push('>');
+    let children = match field("children")? {
+        Value::Tuple(t) => t.e.clone(),
+        Value::Record(c) => c.vals.clone(),
+        Value::Fcn(f) => f.vals.clone(),
+        v => return fail(format!("Was unable to convert element to a tuple or (function) record: {}", fmt(&v))),
+    };
+    let mut inner = String::new();
+    for c in &children {
+        if let Value::Str(s) = svg_elem(ev, c)? {
+            inner += &str_of(s);
+        }
+    }
+    o += &text("innerText")?.replace("<<", "&lt;&lt;").replace(">>", "&gt;&gt;");
+    o += &inner;
+    o += &format!("</{}>", name);
+    Ok(mk_str(&o))
 }
 
 pub fn overrides() -> Vec<Ov> {
@@ -1268,6 +1533,28 @@ pub fn overrides() -> Vec<Ov> {
         }
         Ok(tuple_of(rows))
     }));
+    // SVG (tlc2.overrides.SVG): an element as text, and two points computed in floating point.
+    v.push(("SVG", "SVGElemToString", 0, false, |ev, a| svg_elem(ev, &a[0])));
+    v.push(("SVG", "NodeOfRingNetwork", 0, false, |_, a| {
+        let n: Vec<f64> = (0..5).map(|i| int(&a[i], "NodeOfRingNetwork", i).map(|x| x as i32 as f64)).collect::<R<_>>()?;
+        let angle = (2.0 * std::f64::consts::PI / n[4]) * n[3];
+        Ok(svg_point((n[0] + n[2] * angle.cos()) as i32, (n[1] + n[2] * angle.sin()) as i32))
+    }));
+    v.push(("SVG", "PointOnLine", 0, false, |ev, a| {
+        let coord = |i: usize, f: &str| match unlazy(ev, &a[i])? {
+            Value::Record(r) => match r.get(str_id(f)) {
+                Some(Value::Int(x)) => Ok(*x as i32),
+                _ => arg_err(i, "PointOnLine", "record with the integer fields x and y", &a[i]),
+            },
+            _ => arg_err(i, "PointOnLine", "record with the integer fields x and y", &a[i]),
+        };
+        let seg = int(&a[2], "PointOnLine", 2)? as i32 as f64;
+        let on = |f: &str| -> R<i32> {
+            let (from, to) = (coord(0, f)?, coord(1, f)?);
+            Ok((from as f64 + to.wrapping_sub(from) as f64 / seg) as i32)
+        };
+        Ok(svg_point(on("x")?, on("y")?))
+    }));
     v.push(("CSV", "CSVRecords", 0, false, |ev, a| {
         let path = string(&a[0], "CSVRecords", 0)?;
         if !ev.host.borrow().exists(&path) {
@@ -1275,29 +1562,29 @@ pub fn overrides() -> Vec<Ov> {
         }
         Ok(Value::Int(split_lines(&read_text(ev, &path)?).len() as i64))
     }));
-    // TLC's binary value format (uncompressed only).
+    // TLC's binary value format, in a gzip file when the last argument is TRUE.
     v.push(("IOUtils", "IOSerialize", 0, false, |ev, a| {
         let path = string(&a[1], "IOSerialize", 1)?;
+        let mut bytes = encode_value(ev, &a[0])?;
         if !matches!(a[2], Value::Bool(false)) {
-            return fail("IOSerialize: compressed (gzip) output is not supported; pass FALSE as the third argument.".into());
+            bytes = gzip(&bytes);
         }
-        let bytes = encode_value(ev, &a[0])?;
         host_write(ev.host.borrow().write_file(&path, &bytes))?;
         Ok(Value::Bool(true))
     }));
     v.push(("IOUtils", "IODeserialize", 0, false, |ev, a| {
         let path = string(&a[0], "IODeserialize", 0)?;
-        if !matches!(a[1], Value::Bool(false)) {
-            return fail("IODeserialize: compressed (gzip) input is not supported; pass FALSE as the second argument.".into());
-        }
         let h = ev.host.borrow().clone();
         if !h.exists(&path) {
             return fail(format!("{} (No such file or directory)", path));
         }
-        let bytes = match h.read_file(&path) {
+        let mut bytes = match h.read_file(&path) {
             Ok(b) => b,
             Err(e) => return fail(e),
         };
+        if !matches!(a[1], Value::Bool(false)) {
+            bytes = gunzip(&bytes).or_else(|e| fail(format!("IODeserialize: {}: {}", path, e)))?;
+        }
         Dec { b: &bytes, p: 0, handles: vec![] }.r()
     }));
     // Serialize(value, dest, options) / Deserialize(src, options): only the plain-text format is implemented (as in TLC).

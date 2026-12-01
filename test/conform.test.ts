@@ -407,7 +407,8 @@ function stateGraph(specPath: string, extra: string[] = []) {
   for (const line of read(dot).split('\n')) {
     const node = /^(-?\d+) \[label="(.*)"(,style = filled)?\];?$/.exec(line);
     const edge = /^(-?\d+) -> (-?\d+) \[label="(.*?)"/.exec(line);
-    if (edge) edges.push([edge[1], edge[2], edge[3]]);
+    // an edge is labelled as the trace names the step, `Action(args)`; the observation wants the action alone
+    if (edge) edges.push([edge[1], edge[2], edge[3].replace(/\(.*\)$/, '')]);
     else if (node) {
       const label = node[2].replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
       const st: State = {};
