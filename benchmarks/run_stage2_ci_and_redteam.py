@@ -252,7 +252,7 @@ def run_trace_checks():
         # - Valid trace (full or partial): reaches depth == Len(TraceLog) -> exit 0!
         # - Tampered trace failing at line k: max depth reached is k - 1 -> exit 10 (POSTCONDITION violated) and depth + 1 == k!
         tlc_post_violated = "PostCondition TraceAccepted is violated" in tlc_raw["out"] or tlc_raw["code"] == 10
-        tlc_init_zero = tlc_sum["generated"] == 0 or "0 states generated" in tlc_raw["out"]
+        tlc_init_zero = tlc_sum["generated"] == 0 or bool(re.search(r"(?<!\d)0 states generated", tlc_raw["out"]))
         if tlc_raw["code"] == 0 and tlc_sum["kind"] == "ok" and not tlc_init_zero and not tlc_post_violated:
             tlc_conforms = True
             tlc_fail_line = None
@@ -266,9 +266,15 @@ def run_trace_checks():
             tlc_conforms = False
             tlc_fail_line = (tlc_sum["depth"] + 1) if tlc_sum["depth"] is not None else tlc_sum["trace_len"]
 
+        expected_exits_ok = (
+            (tlc_raw["code"] == 0 and ft_raw["code"] == 0)
+            if item["expected_conform"]
+            else (tlc_raw["code"] == 10 and ft_raw["code"] == 20)
+        )
         exact_match = (
             ft_conforms == tlc_conforms == item["expected_conform"]
             and ft_fail_line == tlc_fail_line == item["expected_fail_line"]
+            and expected_exits_ok
         )
         print(
             f"  {item['name']:30s} exp=({item['expected_conform']},{item['expected_fail_line']}) "
@@ -349,11 +355,27 @@ def main():
     (OUT_DIR / "stage2_ci_and_redteam.json").write_text(json.dumps(report, indent=2) + "\n")
 
     failures = []
-    for group_name, rows in (("layer1_exhaustive", layer1), ("layer2_negative_faults", layer2), ("adversarial_redteam_24", red_results)):
-        for r in rows:
-            for k in ("verdict_w1", "verdict_auto", "verdict_bp0"):
-                if r.get(k) != "PASS":
-                    failures.append(f"{group_name}/{r['name']}:{k}={r.get(k)}")
+    for r in layer1:
+        for k in ("verdict_w1", "verdict_auto", "verdict_bp0", "verdict_bp_vs_bp0"):
+            if r.get(k) != "PASS":
+                failures.append(f"layer1_exhaustive/{r['name']}:{k}={r.get(k)}")
+        for arm in ("tlc", "fasttlc_w1", "fasttlc_auto", "fasttlc_bp0"):
+            if r[arm].get("kind") != "ok" or r[arm].get("exit") != 0:
+                failures.append(f"layer1_exhaustive/{r['name']}:{arm}=({r[arm].get('kind')},exit={r[arm].get('exit')})")
+    for r in layer2:
+        for k in ("verdict_w1", "verdict_auto", "verdict_bp0", "verdict_bp_vs_bp0"):
+            if r.get(k) != "PASS":
+                failures.append(f"layer2_negative_faults/{r['name']}:{k}={r.get(k)}")
+        ref_kind, ref_exit = r["tlc"].get("kind"), r["tlc"].get("exit")
+        if ref_kind == "ok" or ref_exit == 0:
+            failures.append(f"layer2_negative_faults/{r['name']}:tlc_expected_failure_got=({ref_kind},exit={ref_exit})")
+        for arm in ("fasttlc_w1", "fasttlc_auto", "fasttlc_bp0"):
+            if r[arm].get("kind") != ref_kind or r[arm].get("exit") != ref_exit or r[arm].get("exit") == 0:
+                failures.append(f"layer2_negative_faults/{r['name']}:{arm}=({r[arm].get('kind')},exit={r[arm].get('exit')})")
+    for r in red_results:
+        for k in ("verdict_w1", "verdict_auto", "verdict_bp0", "verdict_bp_vs_bp0"):
+            if r.get(k) != "PASS":
+                failures.append(f"adversarial_redteam_24/{r['name']}:{k}={r.get(k)}")
     for r in layer3:
         if not r.get("exact_1to1_match"):
             failures.append(f"layer3_trace_checking/{r['name']}")

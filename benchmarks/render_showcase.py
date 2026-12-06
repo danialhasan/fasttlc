@@ -119,7 +119,7 @@ def main():
     )
     ax_a.add_patch(card)
 
-    ax_a.text(3.5, 93.0, "A. Live 1:1 Conformance Proof (vs. Java TLC 2.20)", fontsize=11.5, fontweight="bold", color="#0f172a", va="center")
+    ax_a.text(3.5, 93.0, "A. Live Conformance Audit (vs. Java TLC 2.20)", fontsize=11.5, fontweight="bold", color="#0f172a", va="center")
     ax_a.plot([3.0, 97.0], [87.5, 87.5], color="#e2e8f0", linewidth=1.0)
 
     rows = [

@@ -114,8 +114,10 @@ def recompute_and_verify_stage3(s3, errors):
         ram_vs_es = round(peak_rss["everystate"] / peak_rss["fasttlc"], 2)
         geo_vs_tlc_raw = round(math.exp(statistics.mean(math.log(recomputed_models[m][w]["meds"]["tlc"] / recomputed_models[m][w]["meds"]["fasttlc"]) for m in models)), 2)
         geo_vs_es_raw = round(math.exp(statistics.mean(math.log(recomputed_models[m][w]["meds"]["everystate"] / recomputed_models[m][w]["meds"]["fasttlc"]) for m in models)), 2)
+        geo_bp0_es_raw = round(math.exp(statistics.mean(math.log(recomputed_models[m][w]["meds"]["everystate"] / recomputed_models[m][w]["meds"]["fasttlc_bp0"]) for m in models)), 2)
         geo_vs_tlc_stored_formula = round(math.exp(statistics.mean(math.log(recomputed_models[m][w]["vs_tlc"]) for m in models)), 2)
         geo_vs_es_stored_formula = round(math.exp(statistics.mean(math.log(recomputed_models[m][w]["vs_es"]) for m in models)), 2)
+        geo_bp0_es_stored_formula = round(math.exp(statistics.mean(math.log(recomputed_models[m][w]["bp0_vs_es"]) for m in models)), 2)
         for k, calc in (
             ("total_speedup_fasttlc_vs_tlc", tot_vs_tlc),
             ("total_speedup_fasttlc_vs_everystate", tot_vs_es),
@@ -124,10 +126,15 @@ def recompute_and_verify_stage3(s3, errors):
             ("ram_reduction_vs_everystate", ram_vs_es),
             ("geomean_speedup_fasttlc_vs_tlc", geo_vs_tlc_stored_formula),
             ("geomean_speedup_fasttlc_vs_everystate", geo_vs_es_stored_formula),
+            ("geomean_speedup_bp0_vs_everystate", geo_bp0_es_stored_formula),
         ):
             if abs(agg[k] - calc) > 0.02:
                 errors.append(f"aggregates.w={w}.{k}: stored={agg[k]} != recomputed={calc}")
-        if abs(geo_vs_tlc_raw - geo_vs_tlc_stored_formula) > 0.05 or abs(geo_vs_es_raw - geo_vs_es_stored_formula) > 0.05:
+        if (
+            abs(geo_vs_tlc_raw - geo_vs_tlc_stored_formula) > 0.05
+            or abs(geo_vs_es_raw - geo_vs_es_stored_formula) > 0.05
+            or abs(geo_bp0_es_raw - geo_bp0_es_stored_formula) > 0.05
+        ):
             errors.append(f"aggregates.w={w}: unrounded geomean diverged unexpectedly from stored geomean")
         recomputed_agg[w] = {
             "totals": totals,
@@ -136,6 +143,7 @@ def recompute_and_verify_stage3(s3, errors):
             "tot_vs_es": tot_vs_es,
             "geo_vs_tlc": geo_vs_tlc_stored_formula,
             "geo_vs_es": geo_vs_es_stored_formula,
+            "geo_vs_es_raw": geo_vs_es_raw,
             "ram_vs_tlc": ram_vs_tlc,
         }
 
@@ -145,18 +153,24 @@ def recompute_and_verify_stage3(s3, errors):
         cdata = s3["ci_pipeline_3layer"][w]
         cmeds = {}
         crss = {}
+        clayers = {}
         for arm in ("tlc", "everystate", "fasttlc"):
             tot_block = cdata[arm]["total"]
             med = verify_sample_stats(tot_block.get("samples_ms"), tot_block, runs, f"ci_pipeline_3layer.w={w}.{arm}", errors)
             cmeds[arm] = med if med is not None else tot_block["median_ms"]
             crss[arm] = tot_block["peak_rss_mb"]
+            clayers[arm] = (
+                cdata[arm]["layer1_median_ms"],
+                cdata[arm]["layer2_median_ms"],
+                cdata[arm]["layer3_median_ms"],
+            )
         vs_tlc = round(cmeds["tlc"] / cmeds["fasttlc"], 2)
         vs_es = round(cmeds["everystate"] / cmeds["fasttlc"], 2)
         if abs(cdata["speedup_fasttlc_vs_tlc"] - vs_tlc) > 0.02:
             errors.append(f"ci_pipeline_3layer.w={w}.speedup_fasttlc_vs_tlc: stored={cdata['speedup_fasttlc_vs_tlc']} != recomputed={vs_tlc}")
         if abs(cdata["speedup_fasttlc_vs_everystate"] - vs_es) > 0.02:
             errors.append(f"ci_pipeline_3layer.w={w}.speedup_fasttlc_vs_everystate: stored={cdata['speedup_fasttlc_vs_everystate']} != recomputed={vs_es}")
-        recomputed_ci[w] = {"meds": cmeds, "rss": crss, "vs_tlc": vs_tlc, "vs_es": vs_es}
+        recomputed_ci[w] = {"meds": cmeds, "rss": crss, "layers": clayers, "vs_tlc": vs_tlc, "vs_es": vs_es}
 
     return recomputed_models, recomputed_agg, recomputed_ci
 
@@ -216,26 +230,36 @@ def verify_stage2_raw(s2, errors):
         if row["expected_conform"]:
             ok = ok and row["tlc_exit"] == 0 and row["fasttlc_exit"] == 0
         else:
-            ok = ok and row["tlc_exit"] != 0 and row["fasttlc_exit"] != 0
+            ok = ok and row["tlc_exit"] == 10 and row["fasttlc_exit"] == 20
         if ok:
             l3_pass += 1
         else:
             errors.append(f"Stage 2 Layer 3 raw trace mismatch on {row['name']}: {row}")
 
-    # Red-team 24: verify verdict class across all modes + exact exit/count tally
+    # Red-team 24: verify verdict class across all modes, fasttlc_auto counts on ok specs, exact runtime-error exits (75 vs 255), and exact exit/count/trace tallies
     red_class_pass = 0
     red_exact_exit_cnt = 0
     red_exact_trace = 0
+    red_runtime_err_75_255 = 0
     for row in s2["adversarial_redteam_24"]:
         t, f1, fa, fb = row["tlc"], row["fasttlc_w1"], row["fasttlc_auto"], row["fasttlc_bp0"]
         class_ok = (
             t["kind"] == f1["kind"] == fa["kind"] == fb["kind"]
-            and row["verdict_w1"] == row["verdict_auto"] == row["verdict_bp0"] == "PASS"
+            and row["verdict_w1"] == row["verdict_auto"] == row["verdict_bp0"] == row.get("verdict_bp_vs_bp0", "PASS") == "PASS"
         )
+        if t["kind"] == "ok":
+            class_ok = class_ok and (
+                t["generated"] == fa["generated"] and t["distinct"] == fa["distinct"]
+            )
+        if t["kind"] == "error":
+            if t["exit"] == 75 and f1["exit"] == fa["exit"] == fb["exit"] == 255:
+                red_runtime_err_75_255 += 1
+            else:
+                class_ok = False
         if class_ok:
             red_class_pass += 1
         else:
-            errors.append(f"Stage 2 red-team raw class mismatch on {row['name']}: tlc={t} ft1={f1} fta={fa} ftb={fb}")
+            errors.append(f"Stage 2 red-team raw mismatch on {row['name']}: tlc={t} ft1={f1} fta={fa} ftb={fb}")
         same_ex_cnt = (
             t["exit"] == f1["exit"] == fa["exit"] == fb["exit"]
             and t["generated"] == f1["generated"] == fb["generated"]
@@ -259,6 +283,7 @@ def verify_stage2_raw(s2, errors):
         "red_total": len(s2["adversarial_redteam_24"]),
         "red_exact_exit_cnt": red_exact_exit_cnt,
         "red_exact_trace": red_exact_trace,
+        "red_runtime_err_75_255": red_runtime_err_75_255,
     }
 
 
@@ -324,7 +349,13 @@ def check_all(s1, s2, s3, reply_draft_path=None):
     conformance = (REPO / "CONFORMANCE.md").read_text()
     sha_prefix = s3["toolchain"]["tla2tools_sha256"][:12]
 
-    lf_oracle = s3["models"]["LeaseFence"]["oracle"]
+    lf_rss_auto = rec_models["LeaseFence"]["auto"]["rss"]["fasttlc"]
+    cm_rss_auto = rec_models["Commit"]["auto"]["rss"]["fasttlc"]
+    ci_w1_ram_red = rec_ci["1"]["rss"]["tlc"] / rec_ci["1"]["rss"]["fasttlc"]
+    ci_auto_ram_red = rec_ci["auto"]["rss"]["tlc"] / rec_ci["auto"]["rss"]["fasttlc"]
+    bp_ram_red = rec_agg["auto"]["peak_rss"]["tlc"] / cm_rss_auto
+    fmt_layers = lambda tup: f"{tup[0]:,.0f} / {tup[1]:,.0f} / {tup[2]:,.0f}"
+
     readme_tokens = [
         f"{ex_det_pass} / {ex_det_total}",
         f"{ex_5s_det_pass} / {ex_5s_det_total}",
@@ -335,6 +366,7 @@ def check_all(s1, s2, s3, reply_draft_path=None):
         f"{s2v['l3_pass']} / {s2v['l3_total']}",
         f"{adv_pass} / {adv_total}",
         f"{s2v['red_exact_exit_cnt']} / {s2v['red_total']}",
+        f"{s2v['red_exact_trace']} / {s2v['red_total']}",
         f"{builtin_pass} / {builtin_pass}",
         f"blockedPass: {cm_json['blockedPass']}, blockedFail: {cm_json['blockedFail']}",
         sha_prefix,
@@ -344,12 +376,20 @@ def check_all(s1, s2, s3, reply_draft_path=None):
         f"{rec_ci['1']['meds']['fasttlc']:,.1f} ms",
         f"{rec_ci['1']['vs_tlc']:.2f}x",
         f"{rec_ci['1']['vs_es']:.2f}x",
+        fmt_layers(rec_ci["1"]["layers"]["tlc"]),
+        fmt_layers(rec_ci["1"]["layers"]["fasttlc"]),
+        f"{ci_w1_ram_red:.1f}x",
         f"{rec_ci['auto']['meds']['tlc']:,.1f} ms",
         f"{rec_ci['auto']['meds']['everystate']:,.1f} ms",
         f"{rec_ci['auto']['meds']['fasttlc']:,.1f} ms",
         f"{rec_ci['auto']['vs_tlc']:.2f}x",
         f"{rec_ci['auto']['vs_es']:.2f}x",
-        f"{lf_oracle['generated']:,} / {lf_oracle['distinct']:,}",
+        fmt_layers(rec_ci["auto"]["layers"]["tlc"]),
+        fmt_layers(rec_ci["auto"]["layers"]["fasttlc"]),
+        f"{ci_auto_ram_red:.1f}x",
+        f"{lf_rss_auto:.1f} MiB",
+        f"{cm_rss_auto:.2f} MiB",
+        f"{bp_ram_red:.1f}x",
         f"{rec_models['LeaseFence']['auto']['meds']['fasttlc']:.1f} ms",
         f"{rec_models['LeaseFence']['auto']['vs_tlc']:.2f}x",
         f"{rec_models['LeaseFence']['auto']['vs_es']:.2f}x",
@@ -366,10 +406,14 @@ def check_all(s1, s2, s3, reply_draft_path=None):
         f"{rec_agg['1']['tot_vs_es']:.2f}x / {rec_agg['auto']['tot_vs_es']:.2f}x",
         f"{rec_agg['1']['geo_vs_tlc']:.2f}x / {rec_agg['auto']['geo_vs_tlc']:.2f}x",
         f"{rec_agg['1']['geo_vs_es']:.2f}x / {rec_agg['auto']['geo_vs_es']:.2f}x",
+        f"{rec_agg['1']['geo_vs_es_raw']:.2f}x / {rec_agg['auto']['geo_vs_es_raw']:.2f}x",
         f"{rec_agg['1']['peak_rss']['tlc']:,.1f} / {rec_agg['auto']['peak_rss']['tlc']:,.1f} MiB",
         f"{rec_agg['1']['peak_rss']['fasttlc']:,.1f} / {rec_agg['auto']['peak_rss']['fasttlc']:,.1f} MiB",
         f"{rec_agg['1']['ram_vs_tlc']:.2f}x / {rec_agg['auto']['ram_vs_tlc']:.2f}x",
     ]
+    for mname, mdata in s3["models"].items():
+        ora = mdata["oracle"]
+        readme_tokens.append(f"{ora['generated']:,} / {ora['distinct']:,} / {ora['depth']}")
     for tok in readme_tokens:
         if tok not in readme:
             errors.append(f"README.md missing receipt-backed token: {tok!r}")
@@ -385,7 +429,9 @@ def check_all(s1, s2, s3, reply_draft_path=None):
         f"{s2v['l3_pass']} / {s2v['l3_total']}",
         f"{adv_pass} / {adv_total}",
         f"{s2v['red_exact_exit_cnt']} / {s2v['red_total']}",
+        f"{s2v['red_exact_trace']} / {s2v['red_total']}",
         f"{builtin_pass} / {builtin_pass}",
+        "Github648.cfg",
         sha_prefix,
     ]
     for tok in conf_tokens:
