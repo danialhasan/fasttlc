@@ -31,3 +31,31 @@ pub mod tshash;
 pub mod value;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
+
+#[cfg(test)]
+pub(crate) static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct EnvRestore {
+    saved: Vec<(&'static str, Option<String>)>,
+}
+
+#[cfg(test)]
+impl EnvRestore {
+    pub(crate) fn capture(keys: &[&'static str]) -> Self {
+        let saved = keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+        EnvRestore { saved }
+    }
+}
+
+#[cfg(test)]
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (k, v) in &self.saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}

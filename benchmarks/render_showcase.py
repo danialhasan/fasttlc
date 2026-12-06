@@ -47,14 +47,23 @@ def main():
     adv_pass = adv16_pass + red24_pass
     adv_total = s1["adversarial_16"]["total_cases"] + len(s2["adversarial_redteam_24"])
 
+    import re
+    sc_tail = " ".join(s1["builtin_suites"]["statechart"]["tail"])
+    cm_tail = " ".join(s1["builtin_suites"]["community"]["tail"])
+    sc_m = re.search(r'"pass":(\d+),"fail":0', sc_tail)
+    cm_m = re.search(r'"pass":(\d+),"fail":0', cm_tail)
+    assert sc_m and cm_m, f"Unexpected builtin suite tails: {sc_tail!r} / {cm_tail!r}"
+    sc_pass = int(sc_m.group(1))
+    cm_pass = int(cm_m.group(1))
     builtin_pass = (
         s1["builtin_suites"]["rust_unit_tests"]["pass"]
         + s1["builtin_suites"]["node_tests_total_pass"]
-        + 33  # statechart pass verified below
-        + 22  # community pass verified below
+        + sc_pass
+        + cm_pass
     )
-    assert '"pass":33,"fail":0' in " ".join(s1["builtin_suites"]["statechart"]["tail"])
-    assert '"pass":22,"fail":0' in " ".join(s1["builtin_suites"]["community"]["tail"])
+    bp_ex_checked = ex["total_cases"] - ex["tally_bp_vs_bp0"].get("SKIP", 0)
+    bp_tm_checked = tm["total_cases"] - tm["tally_bp_vs_bp0"].get("SKIP", 0)
+    bp_checked = bp_ex_checked + bp_tm_checked
 
     ci_auto = s3["ci_pipeline_3layer"]["auto"]
     ci_w1 = s3["ci_pipeline_3layer"]["1"]
@@ -88,8 +97,8 @@ def main():
     host = s3["host"]
     fig.text(
         0.055, 0.928,
-        f"Live 1:1 Equivalence Proof & Quiescent Interleaved Benchmarks  |  Linux x86_64 ({host['cpu_model']}, {host['vcpus']} vCPUs, {host['ram_gb']:.0f} GB RAM)  |  Median of {s3['toolchain']['runs_per_cell']}",
-        fontsize=10.0, color="#475569", va="top",
+        f"Live 1:1 Conformance Audit & Interleaved Benchmarks  |  Linux x86_64 ({host['cpu_model']}, {host['vcpus']} virtual CPUs, {host['ram_gb']:.0f} GB RAM)  |  Median of {s3['toolchain']['runs_per_cell']}",
+        fontsize=9.8, color="#475569", va="top",
     )
     # Subtle divider line under header
     fig.add_artist(plt.Line2D([0.055, 0.97], [0.903, 0.903], color="#e2e8f0", linewidth=1.2))
@@ -114,13 +123,13 @@ def main():
     ax_a.plot([3.0, 97.0], [87.5, 87.5], color="#e2e8f0", linewidth=1.0)
 
     rows = [
-        ("tlaplus/Examples (<=30s deterministic)", f"{ex_det_pass} / {ex_det_total}", "100% exact states & depth", "#059669"),
+        ("tlaplus/Examples (<=30s deterministic)", f"{ex_det_pass} / {ex_det_total}", "100% exact states & ok depth", "#059669"),
         ("Official TLC test-model (live Java TLC)", f"{tm_pass} / {tm_checked}", f"{tm_known_diffs} documented upstream diffs", "#0284c7"),
-        ("Bit-packed vs. General engine (BP=1 vs 0)", f"{bp_total} / {bp_total}", "0 semantic divergences", "#059669"),
+        ("Bit-packed vs. General engine (BP=1 vs 0)", f"{bp_total} / {bp_checked}", "0 semantic divergences", "#059669"),
         ("CI Negative Fault Gates (NoFence + 8)", f"{l2_pass} / {l2_total}", "0% false accept / reject", "#059669"),
-        ("Live DB Trace Replay (JSONL, partial+full)", f"{l3_pass} / {l3_total}", "Exact accept & fail line", "#059669"),
-        ("Cross-Family Adversarial Red-Team", f"{adv_pass} / {adv_total}", "16 core + 12 Astra + 12 Fable", "#059669"),
-        ("Built-In + Statechart + CommunityModules", f"{builtin_pass} / {builtin_pass}", "12 Rust, 94 Node, 33 SC, 22 CM", "#059669"),
+        ("Synthetic JSONL Trace Replay (full+partial)", f"{l3_pass} / {l3_total}", "Exact accept & fail line", "#059669"),
+        ("Cross-Family Adversarial Red-Team", f"{adv_pass} / {adv_total}", "Class parity (21/24 exact exit)", "#059669"),
+        ("Built-In + Statechart + CommunityModules", f"{builtin_pass} / {builtin_pass}", f"12 Rust, 94 Node, {sc_pass} charts, {cm_pass} mod", "#059669"),
     ]
 
     y0 = 80.5
@@ -132,13 +141,13 @@ def main():
         ax_a.text(3.8, y, label, fontsize=8.5, fontweight="bold", color="#1e293b", va="center", ha="left")
         # Pill badge
         pill = patches.FancyBboxPatch(
-            (54.0, y - 2.9), 14.5, 5.8,
+            (52.8, y - 2.9), 14.2, 5.8,
             boxstyle="round,pad=0.3,rounding_size=1.4",
             facecolor=badge_col, edgecolor="none",
         )
         ax_a.add_patch(pill)
-        ax_a.text(61.25, y, score, fontsize=8.3, fontweight="bold", color="#ffffff", va="center", ha="center")
-        ax_a.text(70.5, y, detail, fontsize=8.0, color="#475569", va="center", ha="left")
+        ax_a.text(59.9, y, score, fontsize=8.3, fontweight="bold", color="#ffffff", va="center", ha="center")
+        ax_a.text(68.8, y, detail, fontsize=7.8, color="#475569", va="center", ha="left")
 
     # Honest audit callout footer inside Panel A
     callout = patches.FancyBboxPatch(
@@ -154,8 +163,8 @@ def main():
     )
     ax_a.text(
         4.4, 7.4,
-        f"All {tm_known_diffs} non-passing TLC test-model diffs are documented (4 PRNG, 3 Unicode, 4 SANY, 8 TLC internals).",
-        fontsize=7.2, color="#334155", va="center",
+        f"All {tm_known_diffs} TLC test-model diffs documented: 4 PRNG (1 verdict flip), 3 Unicode, 4 SANY, 1 Java .class, 7 TLC internals.",
+        fontsize=6.7, color="#334155", va="center",
     )
 
     # =========================================================================
@@ -166,8 +175,8 @@ def main():
     engines = [
         "Java TLC 2.20\n(JVM, auto)",
         "everystate 0.4.6\n(Rust, auto)",
-        "fasttlc 0.6.0\n(ours, auto)",
-        "fasttlc 0.6.0\n(ours, w=1)",
+        "fasttlc 0.6.1\n(ours, auto)",
+        "fasttlc 0.6.1\n(ours, w=1)",
     ]
     l1_vals = [
         ci_auto["tlc"]["layer1_median_ms"],
@@ -207,7 +216,7 @@ def main():
     ax_b.barh(yb, l1_vals, height=bh, color=c_l1, label="L1: Exhaustive (1.02M LeaseFence + 2)")
     ax_b.barh(yb, l2_vals, left=l1_vals, height=bh, color=c_l2, label="L2: 9 Broken Fault Gates (NoFence+)")
     l12 = [a + b for a, b in zip(l1_vals, l2_vals)]
-    ax_b.barh(yb, l3_vals, left=l12, height=bh, color=c_l3, label="L3: 8 Live DB Traces (JSONL)")
+    ax_b.barh(yb, l3_vals, left=l12, height=bh, color=c_l3, label="L3: 8 Synthetic JSONL Trace Fixtures")
 
     ax_b.set_yticks(yb)
     ax_b.set_yticklabels(engines, fontsize=8.5, fontweight="bold", color="#0f172a")
@@ -221,10 +230,10 @@ def main():
     ax_b.spines["right"].set_visible(False)
 
     annotations = [
-        f"{tot_vals[0]/1000:.2f} s  ({rss_vals[0]:.0f} MB RAM)",
-        f"{tot_vals[1]:.0f} ms  ({tot_vals[0]/tot_vals[1]:.1f}x vs TLC, {rss_vals[1]:.0f} MB)",
+        f"{tot_vals[0]/1000:.2f} s  ({rss_vals[0]:.0f} MiB RAM)",
+        f"{tot_vals[1]:.0f} ms  ({tot_vals[0]/tot_vals[1]:.1f}x vs TLC, {rss_vals[1]:.0f} MiB)",
         f"{tot_vals[2]:.0f} ms  ({ci_auto['speedup_fasttlc_vs_tlc']:.1f}x vs TLC, {ci_auto['speedup_fasttlc_vs_everystate']:.2f}x vs ES)",
-        f"{tot_vals[3]:.0f} ms  ({ci_w1['speedup_fasttlc_vs_tlc']:.1f}x vs TLC, {rss_vals[3]:.0f} MB RAM)",
+        f"{tot_vals[3]:.0f} ms  ({ci_w1['speedup_fasttlc_vs_tlc']:.1f}x vs TLC, {rss_vals[3]:.0f} MiB RAM)",
     ]
     for i, (tot, note) in enumerate(zip(tot_vals, annotations)):
         bar_end = l12[i] + l3_vals[i]
@@ -245,13 +254,13 @@ def main():
     ax_c = fig.add_subplot(gs[1, :])
 
     model_order = [
-        ("LeaseFence", "LeaseFence\n(1.02M states, BP)"),
-        ("Commit", "Commit 2PC\n(2.30M trans, BP)"),
-        ("Philosophers", "Philosophers\n(525K trans, BP)"),
-        ("GameOfLife", "GameOfLife\n(131K trans, BP)"),
+        ("LeaseFence", "LeaseFence\n(1.02M gen, BP)"),
+        ("Commit", "Commit 2PC\n(2.30M gen, BP)"),
+        ("Philosophers", "Philosophers\n(525K gen, BP)"),
+        ("GameOfLife", "GameOfLife\n(131K gen, BP)"),
         ("Pipeline36", "Pipeline36\n(36 vars+live, BP)"),
-        ("Queue", "Queue FIFO\n(87K trans, BP)"),
-        ("BillingProjection", "BillingProjection\n(53K, general engine)"),
+        ("Queue", "Queue FIFO\n(87K gen, BP)"),
+        ("BillingProjection", "BillingProjection\n(53K gen, general)"),
     ]
 
     x_labels = [lbl for _, lbl in model_order]
@@ -267,7 +276,7 @@ def main():
     ax_c.bar(xc - 1.5 * w, tlc_ms, width=w, label="Base Java TLC 2.20 (-workers auto)", color="#94a3b8")
     ax_c.bar(xc - 0.5 * w, es_ms, width=w, label="Rust everystate 0.4.6 (-workers auto)", color="#64748b")
     ax_c.bar(xc + 0.5 * w, bp0_ms, width=w, label="fasttlc general engine (EVERYSTATE_BITPACK=0)", color="#60a5fa")
-    b_ft = ax_c.bar(xc + 1.5 * w, ft_ms, width=w, label="fasttlc 0.6.0 default (-workers auto)", color="#1d4ed8")
+    b_ft = ax_c.bar(xc + 1.5 * w, ft_ms, width=w, label="fasttlc 0.6.1 default (-workers auto)", color="#1d4ed8")
 
     ax_c.set_yscale("log")
     ax_c.set_ylim(4, 28000)
@@ -304,8 +313,8 @@ def main():
     rss_w1 = agg_w1["max_peak_rss_mb"]
     fig.text(
         0.055, 0.028,
-        f"Reproducible receipts: benchmarks/receipts/*.json  |  tla2tools.jar SHA-256: {sha_short}... (TLC 2.20 / OpenJDK 21)  |  Peak RAM (w=1): fasttlc {rss_w1['fasttlc']:.1f} MB vs. everystate {rss_w1['everystate']:.1f} MB vs. TLC {rss_w1['tlc']:.1f} MB ({agg_w1['ram_reduction_vs_tlc']:.1f}x lower than TLC)",
-        fontsize=8.2, color="#64748b",
+        f"Reproducible receipts: benchmarks/receipts/*.json  |  tla2tools.jar SHA-256: {sha_short}... (TLC 2.20 nightly 2026.12.06 / OpenJDK 21)  |  Peak RAM (w=1): fasttlc {rss_w1['fasttlc']:.1f} vs. everystate {rss_w1['everystate']:.1f} vs. TLC {rss_w1['tlc']:.1f} MiB ({agg_w1['ram_reduction_vs_tlc']:.1f}x lower)",
+        fontsize=7.9, color="#64748b",
     )
 
     assets = repo / "assets"

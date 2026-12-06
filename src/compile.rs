@@ -1504,7 +1504,6 @@ fn set_one(s: &Rc<SetV>, e: &Value, add: bool) -> Option<Value> {
 enum Found {
     Slot(usize),
     Const(Value),
-    ByName(Rc<CE>, Option<usize>),
     /// a LET definition: its scope node and the head of its group
     Let(Rc<Sc>, Rc<Sc>),
     Arg(Rc<Sc>),
@@ -4909,11 +4908,11 @@ mod tests {
         (rc, txt)
     }
 
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn compiled_live_angle_primed_by_name_arg_and_let() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = crate::EnvRestore::capture(&["EVERYSTATE_EVAL", "EVERYSTATE_BITPACK", "FASTTLC_STRICT_SANY"]);
+        std::env::remove_var("FASTTLC_STRICT_SANY");
         // Minimal repro of symmetry/NQ/MC.cfg false acceptance:
         // Assign(var, val) primes a by-name operator parameter `var`.
         // The fair cycle Step0 -> Step1 -> Step0 keeps done = FALSE forever, so `<>done` MUST fail (rc=13).
@@ -5001,7 +5000,9 @@ Prop == <>done
 
     #[test]
     fn strict_sany_enforces_definition_before_use() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = crate::EnvRestore::capture(&["EVERYSTATE_EVAL", "EVERYSTATE_BITPACK", "FASTTLC_STRICT_SANY"]);
+        std::env::remove_var("FASTTLC_STRICT_SANY");
         let forward_tla = r#"---- MODULE StrictFwd ----
 EXTENDS Naturals
 VARIABLE x

@@ -8439,6 +8439,10 @@ mod tests {
 
     #[test]
     fn bitpack_init_guard_and_edge_case_soundness() {
+        let _guard = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = crate::EnvRestore::capture(&["EVERYSTATE_EVAL", "EVERYSTATE_BITPACK", "FASTTLC_STRICT_SANY"]);
+        std::env::remove_var("EVERYSTATE_EVAL");
+        std::env::remove_var("FASTTLC_STRICT_SANY");
         // 1. Unassigned Fcn read before Init assignment
         assert_parity(
             "ProbeInitGuardFcn",

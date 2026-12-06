@@ -1,6 +1,6 @@
 [package]
 name = "fasttlc"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 repository = "https://github.com/danialhasan/fasttlc"
 description = "100x faster drop-in TLA+ model checker in Rust with bit-packed finite-domain compilation (TLC-compatible)"

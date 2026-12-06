@@ -355,9 +355,9 @@ def main():
     for w in worker_modes:
         totals = {a: round(sum(results[m["name"]]["workers"][w][a]["median_ms"] for m in models), 2) for a in arms}
         peak_rss = {a: round(max(results[m["name"]]["workers"][w][a]["peak_rss_mb"] for m in models), 2) for a in arms}
-        geomean_vs_tlc = round(math.exp(statistics.mean(math.log(results[m["name"]]["workers"][w]["speedup_fasttlc_vs_tlc"]) for m in models)), 2)
-        geomean_vs_es = round(math.exp(statistics.mean(math.log(results[m["name"]]["workers"][w]["speedup_fasttlc_vs_everystate"]) for m in models)), 2)
-        geomean_bp0_vs_es = round(math.exp(statistics.mean(math.log(results[m["name"]]["workers"][w]["speedup_bp0_vs_everystate"]) for m in models)), 2)
+        geomean_vs_tlc = round(math.exp(statistics.mean(math.log(results[m["name"]]["workers"][w]["tlc"]["median_ms"] / results[m["name"]]["workers"][w]["fasttlc"]["median_ms"]) for m in models)), 2)
+        geomean_vs_es = round(math.exp(statistics.mean(math.log(results[m["name"]]["workers"][w]["everystate"]["median_ms"] / results[m["name"]]["workers"][w]["fasttlc"]["median_ms"]) for m in models)), 2)
+        geomean_bp0_vs_es = round(math.exp(statistics.mean(math.log(results[m["name"]]["workers"][w]["everystate"]["median_ms"] / results[m["name"]]["workers"][w]["fasttlc_bp0"]["median_ms"]) for m in models)), 2)
         aggregates[w] = {
             "total_median_ms": totals,
             "max_peak_rss_mb": peak_rss,

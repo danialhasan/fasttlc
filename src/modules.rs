@@ -157,12 +157,12 @@ thread_local! {
     static STRICT_SANY_TLS: Cell<bool> = const { Cell::new(false) };
 }
 
-pub struct StrictSanyGuard(bool);
+pub struct StrictSanyGuard(bool, std::marker::PhantomData<*const ()>);
 
 impl StrictSanyGuard {
     pub fn enter(strict: bool) -> Self {
         let prev = STRICT_SANY_TLS.with(|c| c.replace(strict));
-        StrictSanyGuard(prev)
+        StrictSanyGuard(prev, std::marker::PhantomData)
     }
 }
 
@@ -525,7 +525,6 @@ impl Loader {
         // pass 2: resolve names
         if strict {
             let prev_vis = self.strict_visible.replace(strict_init_visible);
-            let mut rec_arities: HashMap<Name, usize> = HashMap::new();
             let res: R<()> = (|| {
                 for step in strict_steps {
                     match step {
@@ -537,7 +536,6 @@ impl Loader {
                         StrictStep::Recursive(nm, arity, loc) => {
                             match info.syms.get(nm) {
                                 Some(Sym::Def(d)) if d.module == me && d.params.len() == arity => {
-                                    rec_arities.insert(nm, arity);
                                     if let Some(v) = self.strict_visible.as_mut() {
                                         v.insert(nm);
                                     }

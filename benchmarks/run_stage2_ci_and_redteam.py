@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -346,7 +347,22 @@ def main():
         "adversarial_redteam_24": red_results,
     }
     (OUT_DIR / "stage2_ci_and_redteam.json").write_text(json.dumps(report, indent=2) + "\n")
-    print("\n=== STAGE 2 VERIFICATION COMPLETE ===", flush=True)
+
+    failures = []
+    for group_name, rows in (("layer1_exhaustive", layer1), ("layer2_negative_faults", layer2), ("adversarial_redteam_24", red_results)):
+        for r in rows:
+            for k in ("verdict_w1", "verdict_auto", "verdict_bp0"):
+                if r.get(k) != "PASS":
+                    failures.append(f"{group_name}/{r['name']}:{k}={r.get(k)}")
+    for r in layer3:
+        if not r.get("exact_1to1_match"):
+            failures.append(f"layer3_trace_checking/{r['name']}")
+    if failures:
+        print(f"\n=== STAGE 2 VERIFICATION FAILED ({len(failures)} mismatches) ===", file=sys.stderr, flush=True)
+        for f in failures:
+            print(f"  - {f}", file=sys.stderr, flush=True)
+        sys.exit(1)
+    print("\n=== STAGE 2 VERIFICATION COMPLETE (ALL PASS) ===", flush=True)
 
 
 if __name__ == "__main__":
