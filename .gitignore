@@ -1,3 +1,5 @@
 /target
 .DS_Store
 *.tar.gz
+__pycache__/
+*.pyc

@@ -153,6 +153,30 @@ pub type SourceResolver = Box<dyn Fn(&str) -> Option<String>>;
 
 type Scope = Vec<(Name, bool, Option<LocalDef>)>;
 
+thread_local! {
+    static STRICT_SANY_TLS: Cell<bool> = const { Cell::new(false) };
+}
+
+pub struct StrictSanyGuard(bool);
+
+impl StrictSanyGuard {
+    pub fn enter(strict: bool) -> Self {
+        let prev = STRICT_SANY_TLS.with(|c| c.replace(strict));
+        StrictSanyGuard(prev)
+    }
+}
+
+impl Drop for StrictSanyGuard {
+    fn drop(&mut self) {
+        STRICT_SANY_TLS.with(|c| c.set(self.0));
+    }
+}
+
+pub fn strict_sany_enabled() -> bool {
+    STRICT_SANY_TLS.with(|c| c.get())
+        || std::env::var("FASTTLC_STRICT_SANY").map_or(false, |v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 pub struct Loader {
     pub modules: HashMap<Name, Rc<ModuleInfo>>,
     pub builtins: HashMap<Name, Rc<ModuleInfo>>,
@@ -163,6 +187,8 @@ pub struct Loader {
     extra_sources: HashMap<String, String>,
     /// name resolution: the identifiers bound and the labels met since the enclosing definition or label
     lab: (Vec<Name>, Vec<Name>),
+    /// when `--strict-sany` is active, restricts symbol resolution to names declared/defined earlier in source order
+    strict_visible: Option<HashSet<Name>>,
 }
 
 fn sem_err<T>(msg: String, loc: Option<Loc>, module: Name) -> R<T> {
@@ -175,7 +201,17 @@ fn contains_ptr<T>(v: &[&'static T], x: &'static T) -> bool {
 
 impl Loader {
     pub fn new(resolve_source: SourceResolver, builtins: HashMap<Name, Rc<ModuleInfo>>) -> Loader {
-        Loader { modules: HashMap::new(), builtins, resolve_source, load_order: vec![], loading: HashSet::new(), globals: OrdMap::default(), extra_sources: HashMap::new(), lab: Default::default() }
+        Loader {
+            modules: HashMap::new(),
+            builtins,
+            resolve_source,
+            load_order: vec![],
+            loading: HashSet::new(),
+            globals: OrdMap::default(),
+            extra_sources: HashMap::new(),
+            lab: Default::default(),
+            strict_visible: None,
+        }
     }
 
     fn scan_extra_modules(&mut self, src: &str) {
@@ -312,12 +348,24 @@ impl Loader {
             }
             Ok(())
         }
+        let strict = strict_sany_enabled();
+        let mut strict_init_visible: HashSet<Name> = HashSet::new();
+        if strict {
+            if let Some(o) = outer {
+                for (k, _) in &o.syms.items {
+                    strict_init_visible.insert(*k);
+                }
+            }
+        }
         let me = ast.name;
         for m in &ast.extends {
             let ext = self.load(*m, Some(me))?;
             for (k, v) in &ext.exports.items {
                 add(&mut info, outer, &extended, me, *k, *v, false, [0; 4])?;
                 extended.insert(*k);
+                if strict {
+                    strict_init_visible.insert(*k);
+                }
             }
             for c in &ext.consts {
                 if !contains_ptr(&info.consts, c) {
@@ -335,6 +383,14 @@ impl Loader {
                 }
             }
         }
+        enum StrictStep {
+            Expose(Name),
+            Recursive(Name, usize, Loc),
+            Def(&'static Def, bool),
+            Assume(&'static Assume, Option<Name>),
+            Instance(&'static InstNode, Rc<Vec<InstSubst>>, Vec<Name>),
+        }
+        let mut strict_steps: Vec<StrictStep> = vec![];
         let mut resolve_later: Vec<(&'static InstNode, Rc<Vec<InstSubst>>)> = vec![];
         let mut theorem_defs: Vec<&'static Def> = vec![];
         for u in &ast.units {
@@ -344,6 +400,9 @@ impl Loader {
                         let d = leak(Decl { is_var: true, name: *n, arity: 0, idx: Cell::new(-1), module: me, value: RefCell::new(None), subst: Cell::new(None) });
                         info.vars.push(d);
                         add(&mut info, outer, &extended, me, *n, Sym::Decl(d), false, [0; 4])?;
+                        if strict {
+                            strict_steps.push(StrictStep::Expose(*n));
+                        }
                     }
                 }
                 Unit::Constants(decls) => {
@@ -351,12 +410,18 @@ impl Loader {
                         let d = leak(Decl { is_var: false, name: p.name, arity: p.arity, idx: Cell::new(-1), module: me, value: RefCell::new(None), subst: Cell::new(None) });
                         info.consts.push(d);
                         add(&mut info, outer, &extended, me, p.name, Sym::Decl(d), false, [0; 4])?;
+                        if strict {
+                            strict_steps.push(StrictStep::Expose(p.name));
+                        }
                     }
                 }
                 Unit::Def(dn) => {
                     let def = leak(Def::new(dn.name, dn.params.clone(), Some(&dn.body), me, dn.local, dn.loc));
                     add(&mut info, outer, &extended, me, dn.name, Sym::Def(def), dn.local, dn.loc)?;
                     info.own_defs.push(def);
+                    if strict {
+                        strict_steps.push(StrictStep::Def(def, false));
+                    }
                 }
                 Unit::Instance(u) => {
                     // importInstance
@@ -381,6 +446,7 @@ impl Loader {
                     }
                     let substs = Rc::new(substs);
                     let prefix = u.name;
+                    let mut inst_names: Vec<Name> = vec![];
                     for (nm, sym) in &m.exports.items {
                         let sd = match sym {
                             Sym::Def(d) => *d,
@@ -388,10 +454,16 @@ impl Loader {
                         };
                         if sd.builtin.get().is_some() && prefix.is_none() {
                             add(&mut info, outer, &extended, me, *nm, *sym, u.local, sd.loc)?;
+                            if strict {
+                                inst_names.push(*nm);
+                            }
                             continue;
                         }
                         if substs.is_empty() && u.params.is_empty() && prefix.is_none() {
                             add(&mut info, outer, &extended, me, *nm, *sym, u.local, sd.loc)?;
+                            if strict {
+                                inst_names.push(*nm);
+                            }
                             continue;
                         }
                         let dname = match prefix {
@@ -404,14 +476,24 @@ impl Loader {
                         def.inst = Some(Inst { orig: sd, substs: substs.clone(), nparams: u.params.len(), env_cache: RefCell::new(None) });
                         let def = leak(def);
                         add(&mut info, outer, &extended, me, dname, Sym::Def(def), u.local, sd.loc)?;
+                        if strict {
+                            inst_names.push(dname);
+                        }
+                    }
+                    if strict {
+                        strict_steps.push(StrictStep::Instance(u, substs.clone(), inst_names));
                     }
                     resolve_later.push((u, substs));
                 }
                 Unit::Assume { name: nm, e, loc, axiom } => {
-                    info.assumes.push(leak(Assume { e, name: *nm, module: me, axiom: *axiom }));
+                    let a = leak(Assume { e, name: *nm, module: me, axiom: *axiom });
+                    info.assumes.push(a);
                     if let Some(nm) = nm {
                         let def = leak(Def::new(*nm, vec![], Some(e), me, false, *loc));
                         add(&mut info, outer, &extended, me, *nm, Sym::Def(def), false, *loc)?;
+                    }
+                    if strict {
+                        strict_steps.push(StrictStep::Assume(a, *nm));
                     }
                 }
                 Unit::Theorem { name: nm, e, loc } => {
@@ -421,6 +503,9 @@ impl Loader {
                             add(&mut info, outer, &extended, me, *nm, Sym::Def(def), false, *loc)?;
                             info.own_defs.push(def);
                             theorem_defs.push(def);
+                            if strict {
+                                strict_steps.push(StrictStep::Def(def, true));
+                            }
                         }
                     }
                 }
@@ -428,36 +513,129 @@ impl Loader {
                     let i = self.process(m, Some(&info))?;
                     inner.insert(m.name, Rc::new(i));
                 }
-                Unit::Recursive => {}
+                Unit::Recursive(decls) => {
+                    if strict {
+                        for p in decls {
+                            strict_steps.push(StrictStep::Recursive(p.name, p.arity, [0; 4]));
+                        }
+                    }
+                }
             }
         }
         // pass 2: resolve names
-        for d in info.own_defs.clone() {
-            let mut scope: Scope = d.params.iter().map(|p| (p.name, false, None)).collect();
-            let body = d.body.get().unwrap();
-            self.lab = Default::default();
-            if let Err(e) = self.resolve(body, &mut scope, &info) {
-                // Theorems may mention things we do not model (proof-only constructs); ignore them.
-                if !matches!(*e, Fail::Tla(_)) || !contains_ptr(&theorem_defs, d) {
-                    return Err(e);
+        if strict {
+            let prev_vis = self.strict_visible.replace(strict_init_visible);
+            let mut rec_arities: HashMap<Name, usize> = HashMap::new();
+            let res: R<()> = (|| {
+                for step in strict_steps {
+                    match step {
+                        StrictStep::Expose(nm) => {
+                            if let Some(v) = self.strict_visible.as_mut() {
+                                v.insert(nm);
+                            }
+                        }
+                        StrictStep::Recursive(nm, arity, loc) => {
+                            match info.syms.get(nm) {
+                                Some(Sym::Def(d)) if d.module == me && d.params.len() == arity => {
+                                    rec_arities.insert(nm, arity);
+                                    if let Some(v) = self.strict_visible.as_mut() {
+                                        v.insert(nm);
+                                    }
+                                }
+                                Some(Sym::Def(d)) if d.module == me => {
+                                    return sem_err(
+                                        format!("RECURSIVE declaration '{}' has arity {}, but definition has arity {}.", nm, arity, d.params.len()),
+                                        Some(d.loc),
+                                        me,
+                                    );
+                                }
+                                _ => {
+                                    return sem_err(format!("RECURSIVE declaration '{}' has no matching definition in module {}.", nm, me), Some(loc), me);
+                                }
+                            }
+                        }
+                        StrictStep::Def(d, is_thm) => {
+                            let mut scope: Scope = d.params.iter().map(|p| (p.name, false, None)).collect();
+                            let body = d.body.get().unwrap();
+                            self.lab = Default::default();
+                            if let Err(e) = self.resolve(body, &mut scope, &info) {
+                                // In strict SANY mode, never mask forward references inside THEOREMs as TRUE.
+                                let is_forward_ref = match &*e {
+                                    Fail::Tla(te) => {
+                                        te.msg.starts_with("Unknown operator: `") && {
+                                            let rest = &te.msg["Unknown operator: `".len()..];
+                                            rest.split('\'').next().map_or(false, |nm| info.syms.get(name(nm)).is_some())
+                                        }
+                                    }
+                                    _ => false,
+                                };
+                                if !matches!(*e, Fail::Tla(_)) || !is_thm || is_forward_ref {
+                                    return Err(e);
+                                }
+                                d.body.set(Some(leak(Node::new(d.loc, E::Bool(true)))));
+                            }
+                            if let Some(v) = self.strict_visible.as_mut() {
+                                v.insert(d.name);
+                            }
+                        }
+                        StrictStep::Assume(a, opt_nm) => {
+                            self.lab = Default::default();
+                            self.resolve(a.e, &mut vec![], &info)?;
+                            if let Some(nm) = opt_nm {
+                                if let Some(v) = self.strict_visible.as_mut() {
+                                    v.insert(nm);
+                                }
+                            }
+                        }
+                        StrictStep::Instance(u, substs, inst_names) => {
+                            let mut scope: Scope = u.params.iter().map(|p| (p.name, false, None)).collect();
+                            self.lab = Default::default();
+                            for s in substs.iter() {
+                                if matches!(s.e.e, E::App { .. }) {
+                                    s.e.op_arg.set(true);
+                                }
+                                self.resolve(s.e, &mut scope, &info)?;
+                            }
+                            if let Some(v) = self.strict_visible.as_mut() {
+                                for nm in inst_names {
+                                    v.insert(nm);
+                                }
+                            }
+                        }
+                    }
                 }
-                d.body.set(Some(leak(Node::new(d.loc, E::Bool(true)))));
-            }
-        }
-        for a in info.assumes.clone() {
-            if a.module == me {
+                Ok(())
+            })();
+            self.strict_visible = prev_vis;
+            res?;
+        } else {
+            for d in info.own_defs.clone() {
+                let mut scope: Scope = d.params.iter().map(|p| (p.name, false, None)).collect();
+                let body = d.body.get().unwrap();
                 self.lab = Default::default();
-                self.resolve(a.e, &mut vec![], &info)?;
-            }
-        }
-        for (u, substs) in resolve_later {
-            let mut scope: Scope = u.params.iter().map(|p| (p.name, false, None)).collect();
-            self.lab = Default::default();
-            for s in substs.iter() {
-                if matches!(s.e.e, E::App { .. }) {
-                    s.e.op_arg.set(true);
+                if let Err(e) = self.resolve(body, &mut scope, &info) {
+                    // Theorems may mention things we do not model (proof-only constructs); ignore them.
+                    if !matches!(*e, Fail::Tla(_)) || !contains_ptr(&theorem_defs, d) {
+                        return Err(e);
+                    }
+                    d.body.set(Some(leak(Node::new(d.loc, E::Bool(true)))));
                 }
-                self.resolve(s.e, &mut scope, &info)?;
+            }
+            for a in info.assumes.clone() {
+                if a.module == me {
+                    self.lab = Default::default();
+                    self.resolve(a.e, &mut vec![], &info)?;
+                }
+            }
+            for (u, substs) in resolve_later {
+                let mut scope: Scope = u.params.iter().map(|p| (p.name, false, None)).collect();
+                self.lab = Default::default();
+                for s in substs.iter() {
+                    if matches!(s.e.e, E::App { .. }) {
+                        s.e.op_arg.set(true);
+                    }
+                    self.resolve(s.e, &mut scope, &info)?;
+                }
             }
         }
         for s in &ast.strings {
@@ -522,7 +700,19 @@ impl Loader {
                     }
                 } else {
                     // the shortest prefix A!B that is a symbol; what follows it selects a subexpression
-                    let find = |x: Name| m.syms.get(x).or_else(|| self.globals.get(x));
+                    let find = |x: Name| {
+                        let local_hit = match &self.strict_visible {
+                            Some(vis) => {
+                                if vis.contains(&x) {
+                                    m.syms.get(x)
+                                } else {
+                                    None
+                                }
+                            }
+                            None => m.syms.get(x),
+                        };
+                        local_hit.or_else(|| self.globals.get(x))
+                    };
                     let mut found = (find(*nm), &[][..], args.len());
                     if let Some(parts) = sel {
                         let mut pre = String::new();

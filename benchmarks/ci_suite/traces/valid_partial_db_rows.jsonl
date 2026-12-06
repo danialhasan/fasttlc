@@ -1,0 +1,10 @@
+{"state":{"owner":"none","leaseEpoch":0,"leasePhase":"idle","dbEpoch":0,"dbOwner":"none","dbWrites":0}}
+{"state":{"owner":"w1","leaseEpoch":1,"leasePhase":"active","dbEpoch":0,"dbOwner":"none","dbWrites":0}}
+{"state":{"owner":"w1","leaseEpoch":1,"leasePhase":"active","dbEpoch":0,"dbOwner":"none","dbWrites":0}}
+{"state":{"owner":"w1","leaseEpoch":1,"leasePhase":"active","dbEpoch":1,"dbOwner":"w1","dbWrites":1}}
+{"state":{"owner":"w1","leaseEpoch":1,"leasePhase":"stopping","dbEpoch":1,"dbOwner":"w1","dbWrites":1}}
+{"state":{"owner":"none","leaseEpoch":1,"leasePhase":"idle","dbEpoch":1,"dbOwner":"w1","dbWrites":1}}
+{"state":{"owner":"w2","leaseEpoch":2,"leasePhase":"active","dbEpoch":1,"dbOwner":"w1","dbWrites":1}}
+{"state":{"owner":"w2","leaseEpoch":2,"leasePhase":"active","dbEpoch":1,"dbOwner":"w1","dbWrites":1}}
+{"state":{"owner":"w2","leaseEpoch":2,"leasePhase":"active","dbEpoch":2,"dbOwner":"w2","dbWrites":2}}
+{"state":{"owner":"none","leaseEpoch":2,"leasePhase":"idle","dbEpoch":2,"dbOwner":"w2","dbWrites":2}}

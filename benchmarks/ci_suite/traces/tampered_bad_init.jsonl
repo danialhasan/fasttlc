@@ -1,0 +1,2 @@
+{"state":{"owner":"none","leaseEpoch":2,"leasePhase":"idle","wakePending":false,"stopEpoch":0,"workerToken":{"w1":0,"w2":0,"w3":0},"workerState":{"w1":"idle","w2":"idle","w3":"idle"},"dbEpoch":0,"prevDbEpoch":0,"lastWriteLeaseEpoch":0,"dbOwner":"none","dbWrites":0,"badRelease":false}}
+{"state":{"owner":"w1","leaseEpoch":1,"leasePhase":"active","wakePending":false,"stopEpoch":0,"workerToken":{"w1":1,"w2":0,"w3":0},"workerState":{"w1":"running","w2":"idle","w3":"idle"},"dbEpoch":0,"prevDbEpoch":0,"lastWriteLeaseEpoch":0,"dbOwner":"none","dbWrites":0,"badRelease":false}}

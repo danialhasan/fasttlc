@@ -189,7 +189,7 @@ impl Node {
 pub enum Unit {
     Variables(Vec<Name>),
     Constants(Vec<Param>),
-    Recursive,
+    Recursive(Vec<Param>),
     Def(DefNode),
     Instance(InstNode),
     Assume { name: Option<Name>, e: Node, loc: Loc, axiom: bool },

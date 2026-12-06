@@ -476,6 +476,40 @@ fn fb(node: N, sc: &Rc<Sc>) -> CE {
         cx.ev.eval(node, &ctx)
     })
 }
+fn fb_unshared(node: N, sc: &Rc<Sc>) -> CE {
+    let sc = sc.clone();
+    let seen = Cell::new(false);
+    Box::new(move |cx| {
+        debug_fb(&seen, "expression", node);
+        cx.fallbacks.set(cx.fallbacks.get() + 1);
+        let ctx = build(&sc, cx, false)?;
+        cx.ev.eval(node, &ctx)
+    })
+}
+fn fb_primed(node: N, sc: &Rc<Sc>) -> CE {
+    let sc = sc.clone();
+    let seen = Cell::new(false);
+    Box::new(move |cx| {
+        debug_fb(&seen, "expression", node);
+        cx.fallbacks.set(cx.fallbacks.get() + 1);
+        let ctx = build(&sc, cx, false)?;
+        let sn = match cx.ev.nxt.borrow_mut().take() {
+            Some(s) => s,
+            None => return bail(),
+        };
+        let im = cx.ev.init_mode.get();
+        let sc_state = cx.ev.cur.replace(sn);
+        let prev = cx.ev.prime_depth.get();
+        cx.ev.prime_depth.set(prev + 1);
+        cx.ev.init_mode.set(false);
+        let r = cx.ev.eval(node, &ctx);
+        let sn = cx.ev.cur.replace(sc_state);
+        *cx.ev.nxt.borrow_mut() = Some(sn);
+        cx.ev.prime_depth.set(prev);
+        cx.ev.init_mode.set(im);
+        r
+    })
+}
 fn fb_act(node: N, sc: &Rc<Sc>) -> AE {
     let sc = sc.clone();
     let seen = Cell::new(false);
@@ -1679,8 +1713,15 @@ impl Comp {
         self.nslots - 1
     }
     fn fallback(&mut self, n: N, sc: &Rc<Sc>) -> CE {
+        if self.reading_nxt {
+            self.unstable = true;
+            return fb_primed(n, sc);
+        }
         if level_of(n) >= 2 {
             self.unstable = true;
+        }
+        if self.two_state {
+            return fb_unshared(n, sc);
         }
         fb(n, sc)
     }
@@ -1826,8 +1867,8 @@ impl Comp {
         self.shape_ok = false;
         self.dshape = None;
         self.dshape_ok = false;
-        let foldable = is_foldable_const(n, sc);
-        let single_slot = if !foldable { single_free_slot(n, sc) } else { None };
+        let foldable = !self.reading_nxt && is_foldable_const(n, sc);
+        let single_slot = if !foldable && !self.reading_nxt { single_free_slot(n, sc) } else { None };
         let ce = self.expr0(n, sc);
         if !std::mem::replace(&mut self.shape_ok, false) {
             self.shape = None;
@@ -1928,6 +1969,10 @@ impl Comp {
                                 let v = v.clone();
                                 Box::new(move |_| Ok(v.clone()))
                             }
+                            ScK::Arg { node, sc: asc, .. } if self.reading_nxt => {
+                                self.unstable = true;
+                                self.expr(*node, asc)
+                            }
                             ScK::Arg { bd: ArgBd::ByName { ce, cache, stable }, .. } => {
                                 if !*stable {
                                     self.unstable = true;
@@ -1945,9 +1990,21 @@ impl Comp {
                                 if !args.is_empty() {
                                     return self.fallback(n, sc);
                                 }
-                                match self.let_value(&def_sc, &head) {
-                                    Some(ce) => ce,
-                                    None => self.fallback(n, sc),
+                                if self.reading_nxt {
+                                    self.unstable = true;
+                                    let id = d as *const DefNode as usize;
+                                    if self.stack.contains(&id) || self.stack.len() > 40 {
+                                        return self.fallback(n, sc);
+                                    }
+                                    self.stack.push(id);
+                                    let body = self.expr(&d.body, &head);
+                                    self.stack.pop();
+                                    body
+                                } else {
+                                    match self.let_value(&def_sc, &head) {
+                                        Some(ce) => ce,
+                                        None => self.fallback(n, sc),
+                                    }
                                 }
                             } else {
                                 // a LET operator applied to arguments: its body, inlined
@@ -2562,6 +2619,7 @@ impl Comp {
         // Specialize direct self-recursive pure operators (e.g. `Sum(f, S)`, `SumSet(S)`, `Fib(n)`):
         // invariant parameters remain bound by-name; the strictly-evaluated varying parameter uses a frame slot.
         if d.params.len() == args.len()
+            && !self.reading_nxt
             && self.stack.len() <= 20
             && !self.rec_defs.iter().any(|r| r.def_id == id)
             && args.iter().all(|a| !matches!(a.e, E::Lambda { .. }))
@@ -4791,5 +4849,241 @@ impl Plans {
             c.redone.get(),
             c.fallbacks.get()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cli::run_cli;
+    use crate::host::{Host, HostRef};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    struct MemHost {
+        files: HashMap<String, Vec<u8>>,
+        out: RefCell<String>,
+    }
+    impl MemHost {
+        fn new(name: &str, tla: &str, cfg: &str) -> Rc<Self> {
+            let mut files = HashMap::new();
+            files.insert(format!("/{name}.tla"), tla.as_bytes().to_vec());
+            files.insert(format!("/{name}.cfg"), cfg.as_bytes().to_vec());
+            Rc::new(Self { files, out: RefCell::new(String::new()) })
+        }
+    }
+    impl Host for MemHost {
+        fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
+            self.files.get(path).cloned().ok_or_else(|| format!("missing {path}"))
+        }
+        fn write_file(&self, _: &str, _: &[u8]) -> Result<(), String> {
+            Err("ro".into())
+        }
+        fn append_file(&self, _: &str, _: &[u8]) -> Result<(), String> {
+            Err("ro".into())
+        }
+        fn exists(&self, path: &str) -> bool {
+            self.files.contains_key(path)
+        }
+        fn env(&self) -> Vec<(String, String)> {
+            vec![]
+        }
+        fn exec(&self, _: &[String], _: Option<&[(String, String)]>) -> Result<(i32, String, String), String> {
+            Err("no exec".into())
+        }
+        fn print(&self, s: &str) {
+            self.out.borrow_mut().push_str(s);
+        }
+        fn now_ms(&self) -> f64 {
+            0.0
+        }
+    }
+
+    fn run_with_args(name: &str, tla: &str, cfg: &str, extra: &[&str]) -> (i32, String) {
+        let host = MemHost::new(name, tla, cfg);
+        let href: HostRef = host.clone();
+        let mut argv: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
+        argv.extend(["-workers".into(), "1".into(), "-lncheck".into(), "final".into(), "-config".into(), format!("/{name}.cfg"), format!("/{name}.tla")]);
+        let rc = run_cli(&argv, href, &[]);
+        let txt = host.out.borrow().clone();
+        (rc, txt)
+    }
+
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn compiled_live_angle_primed_by_name_arg_and_let() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        // Minimal repro of symmetry/NQ/MC.cfg false acceptance:
+        // Assign(var, val) primes a by-name operator parameter `var`.
+        // The fair cycle Step0 -> Step1 -> Step0 keeps done = FALSE forever, so `<>done` MUST fail (rc=13).
+        let tla_arg = r#"---- MODULE LivePrimedArg ----
+EXTENDS Naturals
+VARIABLES x, done
+vars == <<x, done>>
+Assign(var, val) == var' = val
+Init == x = 0 /\ done = FALSE
+Step1 == x = 0 /\ Assign(x, 1) /\ UNCHANGED done
+Step0 == x = 1 /\ Assign(x, 0) /\ UNCHANGED done
+Finish == x = 1 /\ ~done /\ done' = TRUE /\ UNCHANGED x
+Next == Step1 \/ Step0 \/ Finish
+Spec == Init /\ [][Next]_vars /\ WF_vars(Step1 \/ Step0)
+Prop == <>done
+====
+"#;
+        let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+        std::env::remove_var("EVERYSTATE_EVAL");
+        std::env::set_var("EVERYSTATE_BITPACK", "0");
+        let (rc_comp, out_comp) = run_with_args("LivePrimedArg", tla_arg, cfg, &[]);
+        std::env::set_var("EVERYSTATE_EVAL", "tree");
+        let (rc_tree, out_tree) = run_with_args("LivePrimedArg", tla_arg, cfg, &[]);
+        std::env::remove_var("EVERYSTATE_EVAL");
+        std::env::remove_var("EVERYSTATE_BITPACK");
+        assert_eq!(rc_tree, 13, "tree oracle expected rc=13:\n{out_tree}");
+        assert_eq!(rc_comp, 13, "compiled live angle false-accepted primed by-name arg:\n{out_comp}");
+
+        // Same bug surface via zero-arg LET evaluated both unprimed and primed inside WF_vars
+        let tla_let = r#"---- MODULE LivePrimedLet ----
+EXTENDS Naturals
+VARIABLES x, done
+vars == <<x, done>>
+Init == x = 0 /\ done = FALSE
+Toggle == LET cur == x IN cur \in {0, 1} /\ cur' = 1 - cur /\ UNCHANGED done
+Finish == x = 1 /\ ~done /\ done' = TRUE /\ UNCHANGED x
+Next == Toggle \/ Finish
+Spec == Init /\ [][Next]_vars /\ WF_vars(Toggle)
+Prop == <>done
+====
+"#;
+        std::env::remove_var("EVERYSTATE_EVAL");
+        std::env::set_var("EVERYSTATE_BITPACK", "0");
+        let (rc_let_comp, out_let_comp) = run_with_args("LivePrimedLet", tla_let, cfg, &[]);
+        std::env::set_var("EVERYSTATE_EVAL", "tree");
+        let (rc_let_tree, out_let_tree) = run_with_args("LivePrimedLet", tla_let, cfg, &[]);
+        std::env::remove_var("EVERYSTATE_EVAL");
+        std::env::remove_var("EVERYSTATE_BITPACK");
+        assert_eq!(rc_let_tree, 13, "tree oracle expected rc=13:\n{out_let_tree}");
+        assert_eq!(rc_let_comp, 13, "compiled live angle false-accepted primed LET:\n{out_let_comp}");
+
+        // Primed fallback path with by-name arg (tuple-bound CHOOSE hits self.fallback inside prime)
+        let tla_fb = r#"---- MODULE LivePrimedFb ----
+EXTENDS Naturals
+VARIABLES x, done
+vars == <<x, done>>
+CheckViaFallback(v, val) == (CHOOSE <<a, b>> \in {<<v, v>>} : TRUE)' = <<val, val>>
+Init == x = 0 /\ done = FALSE
+Step1 == x = 0 /\ x' = 1 /\ CheckViaFallback(x, 1) /\ UNCHANGED done
+Step0 == x = 1 /\ x' = 0 /\ CheckViaFallback(x, 0) /\ UNCHANGED done
+Finish == x = 1 /\ ~done /\ done' = TRUE /\ UNCHANGED x
+Next == Step1 \/ Step0 \/ Finish
+Spec == Init /\ [][Next]_vars /\ WF_vars(Step1 \/ Step0)
+Prop == <>done
+====
+"#;
+        std::env::remove_var("EVERYSTATE_EVAL");
+        std::env::set_var("EVERYSTATE_BITPACK", "0");
+        let (rc_fb_comp, out_fb_comp) = run_with_args("LivePrimedFb", tla_fb, cfg, &[]);
+        std::env::set_var("EVERYSTATE_EVAL", "tree");
+        let (rc_fb_tree, out_fb_tree) = run_with_args("LivePrimedFb", tla_fb, cfg, &[]);
+        std::env::remove_var("EVERYSTATE_EVAL");
+        std::env::remove_var("EVERYSTATE_BITPACK");
+        assert_eq!(rc_fb_tree, 13, "tree oracle expected rc=13:\n{out_fb_tree}");
+        assert_eq!(rc_fb_comp, 13, "compiled live angle false-accepted primed fallback:\n{out_fb_comp}");
+
+        // Also test with default bitpack ON (not just BP=0)
+        std::env::remove_var("EVERYSTATE_EVAL");
+        std::env::remove_var("EVERYSTATE_BITPACK");
+        let (rc_bp_arg, out_bp_arg) = run_with_args("LivePrimedArg", tla_arg, cfg, &[]);
+        let (rc_bp_let, out_bp_let) = run_with_args("LivePrimedLet", tla_let, cfg, &[]);
+        assert_eq!(rc_bp_arg, 13, "bitpack default false-accepted primed by-name arg:\n{out_bp_arg}");
+        assert_eq!(rc_bp_let, 13, "bitpack default false-accepted primed LET:\n{out_bp_let}");
+    }
+
+    #[test]
+    fn strict_sany_enforces_definition_before_use() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let forward_tla = r#"---- MODULE StrictFwd ----
+EXTENDS Naturals
+VARIABLE x
+Spec == Init /\ [][Next]_x
+Init == x = 0
+Next == x' = 1 - x
+====
+"#;
+        let cfg = "SPECIFICATION Spec\n";
+        // --strict-sany rejects forward reference with Java SANY exit code 150
+        let (rc_strict, out_strict) = run_with_args("StrictFwd", forward_tla, cfg, &["--strict-sany"]);
+        assert_eq!(rc_strict, 150, "--strict-sany must reject forward ref with exit 150:\n{out_strict}");
+
+        // Immediately running default mode WITHOUT manual reset proves STRICT_SANY does not leak across calls
+        let (rc_default, out_default) = run_with_args("StrictFwd", forward_tla, cfg, &[]);
+        assert_eq!(rc_default, 0, "default mode must not inherit strict_sany from prior run:\n{out_default}");
+
+        // Valid RECURSIVE declaration passes under --strict-sany
+        let rec_ok_tla = r#"---- MODULE StrictRecOk ----
+EXTENDS Naturals
+VARIABLE x
+RECURSIVE SumTo(_)
+SumTo(n) == IF n = 0 THEN 0 ELSE n + SumTo(n - 1)
+Init == x = SumTo(3)
+Next == x' = x
+Inv == x = 6
+====
+"#;
+        let rec_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        let (rc_rec_ok, out_rec_ok) = run_with_args("StrictRecOk", rec_ok_tla, rec_cfg, &["--strict-sany"]);
+        assert_eq!(rc_rec_ok, 0, "valid RECURSIVE must pass under --strict-sany:\n{out_rec_ok}");
+
+        // Recursive function definition `fact[n \in 0..3] == ...` without RECURSIVE is legal in SANY
+        let rec_fn_tla = r#"---- MODULE StrictFn ----
+EXTENDS Naturals
+VARIABLE x
+fact[n \in 0..3] == IF n = 0 THEN 1 ELSE n * fact[n - 1]
+Init == x = fact[3]
+Next == x' = x
+Inv == x = 6
+====
+"#;
+        let (rc_fn_ok, out_fn_ok) = run_with_args("StrictFn", rec_fn_tla, rec_cfg, &["--strict-sany"]);
+        assert_eq!(rc_fn_ok, 0, "recursive function definition must pass under --strict-sany:\n{out_fn_ok}");
+
+        // Undeclared self-recursion fails with exit 150 under --strict-sany
+        let rec_bad_tla = r#"---- MODULE StrictRecBad ----
+EXTENDS Naturals
+VARIABLE x
+SumTo(n) == IF n = 0 THEN 0 ELSE n + SumTo(n - 1)
+Init == x = SumTo(3)
+Next == x' = x
+====
+"#;
+        let (rc_rec_bad, out_rec_bad) = run_with_args("StrictRecBad", rec_bad_tla, "INIT Init\nNEXT Next\n", &["--strict-sany"]);
+        assert_eq!(rc_rec_bad, 150, "undeclared recursion must fail with exit 150 under --strict-sany:\n{out_rec_bad}");
+
+        // RECURSIVE arity mismatch fails with exit 150 under --strict-sany
+        let rec_arity_tla = r#"---- MODULE StrictRecArity ----
+EXTENDS Naturals
+VARIABLE x
+RECURSIVE F(_)
+F(a, b) == a + b
+Init == x = F(1, 2)
+Next == x' = x
+====
+"#;
+        let (rc_arity, out_arity) = run_with_args("StrictRecArity", rec_arity_tla, "INIT Init\nNEXT Next\n", &["--strict-sany"]);
+        assert_eq!(rc_arity, 150, "RECURSIVE arity mismatch must fail with exit 150:\n{out_arity}");
+
+        // Forward reference inside THEOREM must NOT be silently turned into TRUE under --strict-sany
+        let thm_fwd_tla = r#"---- MODULE StrictThmFwd ----
+EXTENDS Naturals
+VARIABLE x
+THEOREM T == Later
+Later == FALSE
+ASSUME T
+Init == x = 0
+Next == x' = x
+====
+"#;
+        let (rc_thm, out_thm) = run_with_args("StrictThmFwd", thm_fwd_tla, "INIT Init\nNEXT Next\n", &["--strict-sany"]);
+        assert_eq!(rc_thm, 150, "THEOREM forward ref must fail with exit 150 under --strict-sany:\n{out_thm}");
     }
 }

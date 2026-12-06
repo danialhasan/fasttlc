@@ -1,0 +1,146 @@
+[
+  {
+    "name": "RedAstraPrimedRead",
+    "author_model": "gpt-6.2-astra",
+    "target_surface": "Action evaluation and simultaneous assignment",
+    "expected_trap": "TLC should find two distinct states, (0,0) and (1,1). Reading the old x when evaluating y' would violate Agree on the first step."
+  },
+  {
+    "name": "RedAstraRepeatedAssignment",
+    "author_model": "gpt-6.2-astra",
+    "target_surface": "Conjoined action predicates that constrain the same primed variable",
+    "expected_trap": "Conflict has no successor because its two equalities cannot both hold. The self-loop keeps the initial state live for deadlock checking. TLC should find one distinct state and pass Zero."
+  },
+  {
+    "name": "RedAstraSignedCycle",
+    "author_model": "gpt-6.2-astra",
+    "target_surface": "Small finite domains, signed integer packing, division and remainder",
+    "expected_trap": "TLC should visit 11 distinct states. At x = -4 it requires q = -2 and r = 2. Truncation toward zero can satisfy the reconstruction equality while failing the remainder bound."
+  },
+  {
+    "name": "RedAstraWordEdge",
+    "author_model": "gpt-6.2-astra",
+    "target_surface": "Logical 63-, 64- and 65-bit boundaries in a 65-Boolean state",
+    "expected_trap": "The intended oracle is eight distinct states, each with eight successors. The tuple equality in Init may be rejected by TLC's initial-state generator because it must bind 62 variables. This case is unverified. Physical offsets and backend selection also require independent confirmation."
+  },
+  {
+    "name": "RedAstraHiddenDependency",
+    "author_model": "gpt-6.2-astra",
+    "target_surface": "Invariant conjunct slicing through LET, implication and operator indirection",
+    "expected_trap": "TLC should report Inv on the first transition to x = 1. Only x changes, and the failing conjunct reads x through CurrentOK."
+  },
+  {
+    "name": "RedAstraFairAngle",
+    "author_model": "gpt-6.2-astra",
+    "target_surface": "Weak fairness over a projected variable with existential witnesses and UNCHANGED",
+    "expected_trap": "Hit should pass. While x stays zero, the n = 1 witness continuously enables an A step that changes x. Cycling y with n = 0 satisfies A but cannot discharge WF_x(A)."
+  },
+  {
+    "name": "RedAstraIntermittentFairness",
+    "author_model": "gpt-6.2-astra",
+    "target_surface": "Strong versus weak fairness on a recurring enabled state",
+    "expected_trap": "TLC should reject Distinguish. On the Tick-only cycle, Take is enabled every other step. The cycle satisfies weak fairness for Take and violates strong fairness for Take."
+  },
+  {
+    "name": "RedAstraNestedValues",
+    "author_model": "gpt-6.2-astra",
+    "target_surface": "CHOOSE over equal sets, power sets, nested EXCEPT and sequences",
+    "expected_trap": "TLC should pass with two distinct records. The two CHOOSE inputs are equal sets, so the check requires consistent selection without assuming which member wins."
+  },
+  {
+    "name": "RedAstraInitialOrbit",
+    "author_model": "gpt-6.2-astra",
+    "target_surface": "Duplicate initial generation, model values, symmetry and an injective view",
+    "expected_trap": "Init generates A twice and B once before reduction. A and B belong to one symmetry orbit. The view wraps the owner in a tuple and preserves its identity before symmetry reduction."
+  },
+  {
+    "name": "RedAstraFilteredExit",
+    "author_model": "gpt-6.2-astra",
+    "target_surface": "State and action constraints with default deadlock checking enabled",
+    "expected_trap": "The initial state has two raw successors, both filtered before further exploration. TLC should finish with one distinct state and no deadlock. Checking deadlock only after filtering would report one."
+  },
+  {
+    "name": "RedAstraLazyBranches",
+    "author_model": "gpt-6.2-astra",
+    "target_surface": "Guard and invariant evaluation order for conjunction, disjunction, implication, IF and CASE",
+    "expected_trap": "TLC should pass with one distinct state. Every reference to division by zero or the missing function key lies in a branch whose value is unnecessary on the self-loop."
+  },
+  {
+    "name": "RedAstraActionPrefix",
+    "author_model": "gpt-6.2-astra",
+    "target_surface": "Safety-shaped temporal action property with a finite bad prefix",
+    "expected_trap": "TLC should reject EdgeProperty on the finite prefix 0,1,2. The first transition satisfies Allowed and the second changes x while violating Allowed. Every stuttering step satisfies the bracketed action. Runtime and reference outcomes for this suite have not been measured."
+  },
+  {
+    "name": "RedFableDivMod",
+    "author_model": "claude-fable-5-2",
+    "target_surface": "1: floor division/modulo on negative dividends, signed values in bit-packed fields, negative subtraction results, 0-bit singleton domain (z in {5}), primed variable reused in later conjuncts",
+    "expected_trap": "Java TLC: no error, 16 states generated, 15 distinct, depth 15. A truncating (Rust-style) / or % gives q=-2, r=-1 at x=-7 and violates Euclid/Spot. d ranges over -12..2, so an unsigned or offset-less bit-field wraps and violates Under. z has a singleton domain (0 bits) and must still read back as 5. q', r', d' are computed from the already-assigned x'."
+  },
+  {
+    "name": "RedFableTypeEscape",
+    "author_model": "claude-fable-5-2",
+    "target_surface": "2: speculative domain inference from Init and an unused TypeOK definition, with the value escaping to a negative int, record, sequence, string and set; TypeOK is NOT in the cfg",
+    "expected_trap": "Java TLC: no error, 10 states generated, 9 distinct, depth 9. TypeOK is defined but not checked, so a compiler that packs x into 2 bits from Init or TypeOK must fall back or widen when x becomes -1, a record, a 5-element sequence, a string and a set of large ints. Truncation, a spurious type error, or merged states (fewer than 9 distinct) are all bugs. The => guards must short-circuit so x.a is never evaluated on a non-record."
+  },
+  {
+    "name": "RedFableTypeGrow",
+    "author_model": "claude-fable-5-2",
+    "target_surface": "2 and 6: TypeOK IS in the cfg, with 4 initial states in [1..2 -> {a,b}], and a function whose domain grows to 1..3 one step later (invariant violation at depth 2, not at init)",
+    "expected_trap": "Java TLC: 'Invariant TypeOK is violated' (not the initial-state variant), with a 2-state trace f = <<\"b\", \"b\">> -> f = <<\"b\", \"b\", \"b\">>. TLC prints functions over 1..n as tuples. A bit-packed encoding sized for 2 slots must not drop the third element (which would make the successor equal an existing state and hide the violation), must not crash, and must not report it as an init violation. All 4 initial states satisfy TypeOK. Counts at the point of violation are only comparable with -workers 1."
+  },
+  {
+    "name": "RedFableExceptAlias",
+    "author_model": "claude-fable-5-2",
+    "target_surface": "3: multi-clause EXCEPT with aliased indices and @, nested !.a[i] path, out-of-domain EXCEPT on a function, a tuple and inside a record path, negative result from @ - 1",
+    "expected_trap": "Java TLC: no error, 22 states generated, 13 distinct, depth 3. EXCEPT clauses apply left to right, so when i = j the second clause sees @ = 1 and f[i] = 2; evaluating @ against the original f gives 1 and breaks SumInv. The 9 (i,j) pairs yield 6 distinct successors. [f EXCEPT ![7] = 9] and !.a[3] = 5 are out-of-domain no-ops in TLC (at most a warning), not errors and not domain extensions. r.b becomes -1. If Java prints a warning for the out-of-domain updates, the verdict and counts are still the oracle."
+  },
+  {
+    "name": "RedFablePrimeConflict",
+    "author_model": "claude-fable-5-2",
+    "target_surface": "4: redundant and conflicting primed assignments, UNCHANGED with repeated variables, primed membership followed by a primed filter, two disjuncts producing the same successor",
+    "expected_trap": "Java TLC: no error, no deadlock, exactly 21 states generated, 8 distinct, depth 5. A and B always produce the same successor and both must be counted in generated. C (x' = 1 /\\ x' = 2) is never enabled: the second conjunct is a test, not a last-write-wins overwrite, and not an error. E is enabled only when y = 0. F yields one successor at x = 0 and none elsewhere. UNCHANGED <<y, y>> and <<x, y, x>> are legal. A BitRule fusion that deduplicates A and B gives 15 generated; one that lets the second x' assignment win adds bogus states."
+  },
+  {
+    "name": "RedFableMaskSlice",
+    "author_model": "claude-fable-5-2",
+    "target_surface": "5: changed_mask invariant slicing when the invariant reaches a variable only through a zero-arity definition inside a LET operator passed as a higher-order argument; plus CHOOSE, IF-THEN-ELSE and ASSUME over a CONSTANT",
+    "expected_trap": "Java TLC: 'Invariant InvHO is violated', with a unique shortest 5-state trace where a = 0, b = 0 and c = 0,1,2,3,4. InvHO mentions c only via GetC inside the LET operator Q handed to Check. If the mask analysis concludes InvHO reads no variables (or not c), it is skipped on IncC steps, which change only c, and the checker wrongly reports no error with 30 distinct states. InvChoose and InvIf hold everywhere; InvIf reads c only in its ELSE branch."
+  },
+  {
+    "name": "RedFableConstraint",
+    "author_model": "claude-fable-5-2",
+    "target_surface": "6: CONSTRAINT plus ACTION_CONSTRAINT with deadlock detection on; discarded successors still count as generated and must not be explored or reported as deadlock",
+    "expected_trap": "Java TLC: no error, no deadlock, 17 states generated, 8 distinct, depth 5. Successors with x = 4 and the (x,1) -> (x,0) steps are generated and counted, then discarded and never expanded. Exploring past the constraint reaches x = 5 and violates Inv (or never terminates). Dropping discarded successors from the count gives fewer than 17 generated. Treating a state whose successors are all filtered as deadlocked is wrong. Inv is written to hold on the discarded x = 4 states, so the verdict does not depend on whether invariants are evaluated on them."
+  },
+  {
+    "name": "RedFableStutterWF",
+    "author_model": "claude-fable-5-2",
+    "target_surface": "7: WF_x(A) where A is enabled only as a stuttering step, so <A>_x is never enabled and the fairness condition is vacuous",
+    "expected_trap": "Java TLC: 'Temporal properties were violated', with a counterexample of State 1: x = 0 followed by Stuttering; 4 states generated, 2 distinct. ENABLED <<A>>_x is FALSE at x = 0 because A cannot change x, so WF_x(A) constrains nothing and stuttering at x = 0 forever is a fair behaviour. B has no fairness. A BpLiveEnabled that computes ENABLED A instead of ENABLED <<A>>_x, or a BpLiveAngle that counts the 0 -> 0 self-loop as an <A>_x step, changes the fairness obligations and can wrongly report the property as satisfied. No deadlock should be reported."
+  },
+  {
+    "name": "RedFableStrongFair",
+    "author_model": "claude-fable-5-2",
+    "target_surface": "7: SF versus WF on an intermittently enabled action, with <>P, <>[]P, P ~> Q, []<>P and ENABLED over a parameterised sub-action",
+    "expected_trap": "Java TLC: no error, all six properties hold, 5 states generated, 3 distinct. Go is enabled only at pc = 1, and Toggle keeps flipping pc, so Go is enabled infinitely often but never continuously. Only strong fairness forces it; an implementation that treats SF as WF reports a bogus counterexample looping (0,F) <-> (1,F). Fin is a pure stuttering step, so the final state must not count as a deadlock. EnParam needs ENABLED on the single instance Set(0), not on the whole Toggle disjunction."
+  },
+  {
+    "name": "RedFableFanout",
+    "author_model": "claude-fable-5-2",
+    "target_surface": "8: wide fan-out under -workers auto with exact generated/distinct counts, heavy duplicate successors hitting the lock-free fingerprint set, RECURSIVE operators in invariants",
+    "expected_trap": "Java TLC: no error, exactly 12501 states generated (1 + 625 x 20), 625 distinct, depth 5, and identical for every worker count. Each state has 20 successors, 4 of them self-loops and most of the rest already seen, so a racy AtomicU64Set / DirectBitSet insert shows up as distinct != 625 or a count that varies between runs. A memoised Sum or Fact keyed on a stale or hash-consed id returns wrong values and breaks an invariant. v = 0..4 needs 3 bits per slot with 3 unused codes, which catches a packer that assumes power-of-two domains."
+  },
+  {
+    "name": "RedFableSetOps",
+    "author_model": "claude-fable-5-2",
+    "target_surface": "9: SUBSET, UNION, set filter and set map with tuple patterns, \\E <<a, b>> \\in P destructuring, Cartesian product, duplicate successors from different witnesses",
+    "expected_trap": "Java TLC: no error, no deadlock, 19 states generated, 8 distinct, depth 4. From S = {1,2,3}, Del has three witnesses <<1,2>>, <<1,3>>, <<2,3>> that give successors {2,3}, {2,3}, {1,3}; all three count as generated. Traps: set equality must be extensional across different constructions (a filter over SUBSET versus a map over a tuple pattern), UNION of an empty family is {}, the tuple-pattern binders must bind both components, and set values must be canonical in the bit-packed or hash-consed form so equal sets fingerprint identically."
+  },
+  {
+    "name": "RedFableCaseNoOther",
+    "author_model": "claude-fable-5-2",
+    "target_surface": "9: CASE without OTHER where no arm matches, raised while computing a successor (a runtime evaluation error, not an invariant violation and not a deadlock)",
+    "expected_trap": "Java TLC: aborts with an evaluation error (a CASE with no condition true) while computing the successor of x = 2, y = \"two\", prints the 3-state behaviour up to that point, and exits non-zero. Before the error there are 3 distinct states. A compiler that turns CASE into a lookup table with a default arm, or treats a failed CASE as a disabled action, instead reports a deadlock at x = 2 or continues silently; both are wrong. The exact message text and exit code should be taken from the Java run."
+  }
+]

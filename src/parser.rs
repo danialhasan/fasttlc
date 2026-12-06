@@ -292,13 +292,14 @@ impl Parser {
                 }
                 "RECURSIVE" => {
                     self.next()?;
+                    let mut decls = vec![];
                     loop {
-                        self.parse_op_decl()?;
+                        decls.push(self.parse_op_decl()?);
                         if !self.eat_op(",")? {
                             break;
                         }
                     }
-                    return Ok(Some(Unit::Recursive));
+                    return Ok(Some(Unit::Recursive(decls)));
                 }
                 "LOCAL" => {
                     self.next()?;

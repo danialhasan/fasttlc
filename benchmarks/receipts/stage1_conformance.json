@@ -1,0 +1,1092 @@
+{
+  "meta": {
+    "timestamp_utc": "2026-12-06T07:18:33Z",
+    "tla2tools_sha256": "28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b",
+    "tlc_version": "TLC - provides model checking and simulation of TLA+ specifications - Version 2026.12.06.053005",
+    "java_version": "openjdk version \"21.0.13.1\" 2026-11-17",
+    "fasttlc_version": "fasttlc 0.6.0 - a TLA+ model checker (TLC-compatible command line)",
+    "everystate_version": "everystate 0.4.6 - a TLA+ model checker (TLC-compatible command line)",
+    "cpus": 8
+  },
+  "builtin_suites": {
+    "rust_unit_tests": {
+      "pass": 12,
+      "fail": 0
+    },
+    "statechart": {
+      "code": 0,
+      "tail": [
+        "{\"pass\":33,\"fail\":0}"
+      ]
+    },
+    "community": {
+      "code": 0,
+      "tail": [
+        "ok   tests/FunctionsTests",
+        "ok   tests/RelationTests",
+        "{\"pass\":22,\"fail\":0,\"blockedPass\":2,\"blockedFail\":1}"
+      ]
+    },
+    "node_tests": {
+      "test/liveness.test.ts": {
+        "code": 0,
+        "pass": 11,
+        "fail": 0
+      },
+      "test/lncheck.test.ts": {
+        "code": 0,
+        "pass": 17,
+        "fail": 0
+      },
+      "test/print.test.ts": {
+        "code": 0,
+        "pass": 1,
+        "fail": 0
+      },
+      "test/regress.test.ts": {
+        "code": 0,
+        "pass": 58,
+        "fail": 0
+      },
+      "test/stepcache.test.ts": {
+        "code": 0,
+        "pass": 7,
+        "fail": 0
+      }
+    },
+    "node_tests_total_pass": 94,
+    "node_tests_total_fail": 0
+  },
+  "strict_sany_check": {
+    "tlc_exit": 150,
+    "tlc_kind": "parse-error",
+    "fasttlc_default_exit": 0,
+    "fasttlc_strict_sany_exit": 150,
+    "parity_with_tlc": true
+  },
+  "adversarial_16": {
+    "corpus": "adversarial_16",
+    "total_cases": 16,
+    "elapsed_s": 4.6,
+    "tally_w1": {
+      "PASS": 16
+    },
+    "tally_bp0": {
+      "PASS": 16
+    },
+    "tally_bp_vs_bp0": {
+      "PASS": 16
+    },
+    "tally_auto": {
+      "PASS": 16
+    },
+    "non_pass_w1": []
+  },
+  "tlaplus_examples_le30s": {
+    "corpus": "tlaplus_examples_le30s",
+    "total_cases": 149,
+    "elapsed_s": 661.31,
+    "tally_w1": {
+      "PASS": 148,
+      "COUNT": 1
+    },
+    "tally_bp0": {
+      "PASS": 148,
+      "COUNT": 1
+    },
+    "tally_bp_vs_bp0": {
+      "PASS": 149
+    },
+    "tally_auto": {
+      "PASS": 148,
+      "COUNT": 1
+    },
+    "non_pass_w1": [
+      {
+        "key": "specifications/SpanningTree/SpanTreeRandom.cfg",
+        "verdict_w1": "COUNT",
+        "verdict_bp0": "COUNT",
+        "verdict_auto": "COUNT",
+        "tlc": {
+          "kind": "ok",
+          "generated": 67529,
+          "distinct": 6775,
+          "queue": 0,
+          "depth": 6,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 3021.79
+        },
+        "fasttlc_w1": {
+          "kind": "ok",
+          "generated": 1044320,
+          "distinct": 65396,
+          "queue": 0,
+          "depth": 6,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 3366.21
+        },
+        "fasttlc_bp0": {
+          "kind": "ok",
+          "generated": 1044320,
+          "distinct": 65396,
+          "queue": 0,
+          "depth": 6,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 3251.84
+        },
+        "fasttlc_auto": {
+          "kind": "ok",
+          "generated": 1044320,
+          "distinct": 65396,
+          "queue": 0,
+          "depth": 6,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 3233.08
+        }
+      }
+    ],
+    "le_5s_total": 122,
+    "le_5s_tally_w1": {
+      "PASS": 121,
+      "COUNT": 1
+    },
+    "le_5s_tally_auto": {
+      "PASS": 121,
+      "COUNT": 1
+    },
+    "le_5s_tally_bp0": {
+      "PASS": 121,
+      "COUNT": 1
+    },
+    "le_5s_tally_bp_vs_bp0": {
+      "PASS": 122
+    }
+  },
+  "tlc_test_model": {
+    "corpus": "tlc_test_model",
+    "total_cases": 414,
+    "elapsed_s": 700.03,
+    "tally_w1": {
+      "PASS": 391,
+      "SKIP": 4,
+      "KIND": 13,
+      "COUNT": 6
+    },
+    "tally_bp0": {
+      "PASS": 391,
+      "SKIP": 4,
+      "KIND": 13,
+      "COUNT": 6
+    },
+    "tally_bp_vs_bp0": {
+      "PASS": 411,
+      "SKIP": 3
+    },
+    "tally_auto": {
+      "PASS": 394,
+      "SKIP": 4,
+      "KIND": 13,
+      "COUNT": 3
+    },
+    "non_pass_w1": [
+      {
+        "key": "EmptySetEqAssume.cfg",
+        "verdict_w1": "KIND",
+        "verdict_bp0": "KIND",
+        "verdict_auto": "KIND",
+        "tlc": {
+          "kind": "ok",
+          "generated": 0,
+          "distinct": 0,
+          "queue": 0,
+          "depth": 0,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 1125.32
+        },
+        "fasttlc_w1": {
+          "kind": "assumption",
+          "generated": null,
+          "distinct": null,
+          "queue": null,
+          "depth": null,
+          "trace_len": 0,
+          "exit": 10,
+          "ms": 8.11
+        },
+        "fasttlc_bp0": {
+          "kind": "assumption",
+          "generated": null,
+          "distinct": null,
+          "queue": null,
+          "depth": null,
+          "trace_len": 0,
+          "exit": 10,
+          "ms": 8.93
+        },
+        "fasttlc_auto": {
+          "kind": "assumption",
+          "generated": null,
+          "distinct": null,
+          "queue": null,
+          "depth": null,
+          "trace_len": 0,
+          "exit": 10,
+          "ms": 7.25
+        }
+      },
+      {
+        "key": "InitialLivenessEvaluationError.cfg",
+        "verdict_w1": "KIND",
+        "verdict_bp0": "KIND",
+        "verdict_auto": "KIND",
+        "tlc": {
+          "kind": "error",
+          "generated": 1,
+          "distinct": 1,
+          "queue": 1,
+          "depth": 1,
+          "trace_len": 0,
+          "exit": 151,
+          "ms": 804.31,
+          "tail": "Parsing file /content/refs/tlaplus/tlatools/org.lamport.tlatools/test-model/InitialLivenessEvaluationError.tla | Semantic processing of module InitialLivenessEvaluationError"
+        },
+        "fasttlc_w1": {
+          "kind": "invariant:Inv",
+          "generated": 2,
+          "distinct": 2,
+          "queue": 0,
+          "depth": 2,
+          "trace_len": 2,
+          "exit": 12,
+          "ms": 4.42
+        },
+        "fasttlc_bp0": {
+          "kind": "invariant:Inv",
+          "generated": 2,
+          "distinct": 2,
+          "queue": 0,
+          "depth": 2,
+          "trace_len": 2,
+          "exit": 12,
+          "ms": 3.06
+        },
+        "fasttlc_auto": {
+          "kind": "invariant:Inv",
+          "generated": 2,
+          "distinct": 2,
+          "queue": 0,
+          "depth": 2,
+          "trace_len": 2,
+          "exit": 12,
+          "ms": 4.59
+        }
+      },
+      {
+        "key": "KSubsetAssume.cfg",
+        "verdict_w1": "KIND",
+        "verdict_bp0": "KIND",
+        "verdict_auto": "KIND",
+        "tlc": {
+          "kind": "ok",
+          "generated": 0,
+          "distinct": 0,
+          "queue": 0,
+          "depth": 0,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 1089.62
+        },
+        "fasttlc_w1": {
+          "kind": "error",
+          "generated": null,
+          "distinct": null,
+          "queue": null,
+          "depth": null,
+          "trace_len": 0,
+          "exit": 10,
+          "ms": 99.73,
+          "tail": "Error: Evaluating assumption line 266, col 8 to line 266, col 32 of module KSubsetAssume failed."
+        },
+        "fasttlc_bp0": {
+          "kind": "error",
+          "generated": null,
+          "distinct": null,
+          "queue": null,
+          "depth": null,
+          "trace_len": 0,
+          "exit": 10,
+          "ms": 107.85,
+          "tail": "Error: Evaluating assumption line 266, col 8 to line 266, col 32 of module KSubsetAssume failed."
+        },
+        "fasttlc_auto": {
+          "kind": "error",
+          "generated": null,
+          "distinct": null,
+          "queue": null,
+          "depth": null,
+          "trace_len": 0,
+          "exit": 10,
+          "ms": 95.49,
+          "tail": "Error: Evaluating assumption line 266, col 8 to line 266, col 32 of module KSubsetAssume failed."
+        }
+      },
+      {
+        "key": "NormalizationAssume.cfg",
+        "verdict_w1": "KIND",
+        "verdict_bp0": "KIND",
+        "verdict_auto": "KIND",
+        "tlc": {
+          "kind": "ok",
+          "generated": 0,
+          "distinct": 0,
+          "queue": 0,
+          "depth": 0,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 914.87
+        },
+        "fasttlc_w1": {
+          "kind": "error",
+          "generated": null,
+          "distinct": null,
+          "queue": null,
+          "depth": null,
+          "trace_len": 0,
+          "exit": 10,
+          "ms": 5.31,
+          "tail": "Error: Evaluating assumption line 13, col 8 to line 13, col 18 of module NormalizationAssume failed."
+        },
+        "fasttlc_bp0": {
+          "kind": "error",
+          "generated": null,
+          "distinct": null,
+          "queue": null,
+          "depth": null,
+          "trace_len": 0,
+          "exit": 10,
+          "ms": 5.41,
+          "tail": "Error: Evaluating assumption line 13, col 8 to line 13, col 18 of module NormalizationAssume failed."
+        },
+        "fasttlc_auto": {
+          "kind": "error",
+          "generated": null,
+          "distinct": null,
+          "queue": null,
+          "depth": null,
+          "trace_len": 0,
+          "exit": 10,
+          "ms": 3.81,
+          "tail": "Error: Evaluating assumption line 13, col 8 to line 13, col 18 of module NormalizationAssume failed."
+        }
+      },
+      {
+        "key": "NormalizationLiveness.cfg",
+        "verdict_w1": "KIND",
+        "verdict_bp0": "KIND",
+        "verdict_auto": "KIND",
+        "tlc": {
+          "kind": "ok",
+          "generated": 3,
+          "distinct": 2,
+          "queue": 0,
+          "depth": 2,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 829.56
+        },
+        "fasttlc_w1": {
+          "kind": "error",
+          "generated": null,
+          "distinct": null,
+          "queue": null,
+          "depth": null,
+          "trace_len": 0,
+          "exit": 255,
+          "ms": 3.56,
+          "tail": "Error: TLC threw an unexpected exception. | This was probably caused by an error in the spec or model."
+        },
+        "fasttlc_bp0": {
+          "kind": "error",
+          "generated": null,
+          "distinct": null,
+          "queue": null,
+          "depth": null,
+          "trace_len": 0,
+          "exit": 255,
+          "ms": 3.06,
+          "tail": "Error: TLC threw an unexpected exception. | This was probably caused by an error in the spec or model."
+        },
+        "fasttlc_auto": {
+          "kind": "error",
+          "generated": null,
+          "distinct": null,
+          "queue": null,
+          "depth": null,
+          "trace_len": 0,
+          "exit": 255,
+          "ms": 2.95,
+          "tail": "Error: TLC threw an unexpected exception. | This was probably caused by an error in the spec or model."
+        }
+      },
+      {
+        "key": "NormalizationTLCSet.cfg",
+        "verdict_w1": "KIND",
+        "verdict_bp0": "KIND",
+        "verdict_auto": "KIND",
+        "tlc": {
+          "kind": "ok",
+          "generated": 3,
+          "distinct": 2,
+          "queue": 0,
+          "depth": 2,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 815.08
+        },
+        "fasttlc_w1": {
+          "kind": "error",
+          "generated": 0,
+          "distinct": 0,
+          "queue": 0,
+          "depth": 0,
+          "trace_len": 0,
+          "exit": 255,
+          "ms": 4.86,
+          "tail": "Error: TLC threw an unexpected exception. | This was probably caused by an error in the spec or model."
+        },
+        "fasttlc_bp0": {
+          "kind": "error",
+          "generated": 0,
+          "distinct": 0,
+          "queue": 0,
+          "depth": 0,
+          "trace_len": 0,
+          "exit": 255,
+          "ms": 3.9,
+          "tail": "Error: TLC threw an unexpected exception. | This was probably caused by an error in the spec or model."
+        },
+        "fasttlc_auto": {
+          "kind": "error",
+          "generated": 0,
+          "distinct": 0,
+          "queue": 0,
+          "depth": 0,
+          "trace_len": 0,
+          "exit": 255,
+          "ms": 4.19,
+          "tail": "Error: TLC threw an unexpected exception. | This was probably caused by an error in the spec or model."
+        }
+      },
+      {
+        "key": "RandomElement.cfg",
+        "verdict_w1": "COUNT",
+        "verdict_bp0": "COUNT",
+        "verdict_auto": "PASS",
+        "tlc": {
+          "kind": "invariant:Inv",
+          "generated": 908,
+          "distinct": 820,
+          "queue": 365,
+          "depth": 11,
+          "trace_len": 11,
+          "exit": 12,
+          "ms": 1004.28
+        },
+        "fasttlc_w1": {
+          "kind": "invariant:Inv",
+          "generated": 932,
+          "distinct": 841,
+          "queue": 374,
+          "depth": 11,
+          "trace_len": 11,
+          "exit": 12,
+          "ms": 8.33
+        },
+        "fasttlc_bp0": {
+          "kind": "invariant:Inv",
+          "generated": 932,
+          "distinct": 841,
+          "queue": 374,
+          "depth": 11,
+          "trace_len": 11,
+          "exit": 12,
+          "ms": 7.03
+        },
+        "fasttlc_auto": {
+          "kind": "invariant:Inv",
+          "generated": 932,
+          "distinct": 841,
+          "queue": 374,
+          "depth": 11,
+          "trace_len": 11,
+          "exit": 12,
+          "ms": 7.15
+        }
+      },
+      {
+        "key": "RandomElementXandY.cfg",
+        "verdict_w1": "KIND",
+        "verdict_bp0": "KIND",
+        "verdict_auto": "KIND",
+        "tlc": {
+          "kind": "invariant:Inv",
+          "generated": 3,
+          "distinct": 3,
+          "queue": 0,
+          "depth": 3,
+          "trace_len": 3,
+          "exit": 12,
+          "ms": 948.97
+        },
+        "fasttlc_w1": {
+          "kind": "ok",
+          "generated": 2,
+          "distinct": 1,
+          "queue": 0,
+          "depth": 1,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 4.71
+        },
+        "fasttlc_bp0": {
+          "kind": "ok",
+          "generated": 2,
+          "distinct": 1,
+          "queue": 0,
+          "depth": 1,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 4.51
+        },
+        "fasttlc_auto": {
+          "kind": "ok",
+          "generated": 2,
+          "distinct": 1,
+          "queue": 0,
+          "depth": 1,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 4.69
+        }
+      },
+      {
+        "key": "RandomSubsetNext.cfg",
+        "verdict_w1": "COUNT",
+        "verdict_bp0": "COUNT",
+        "verdict_auto": "PASS",
+        "tlc": {
+          "kind": "invariant:Inv",
+          "generated": 67321,
+          "distinct": 7732,
+          "queue": 999,
+          "depth": 11,
+          "trace_len": 11,
+          "exit": 12,
+          "ms": 1571.38
+        },
+        "fasttlc_w1": {
+          "kind": "invariant:Inv",
+          "generated": 66951,
+          "distinct": 7695,
+          "queue": 999,
+          "depth": 11,
+          "trace_len": 11,
+          "exit": 12,
+          "ms": 188.38
+        },
+        "fasttlc_bp0": {
+          "kind": "invariant:Inv",
+          "generated": 66951,
+          "distinct": 7695,
+          "queue": 999,
+          "depth": 11,
+          "trace_len": 11,
+          "exit": 12,
+          "ms": 179.34
+        },
+        "fasttlc_auto": {
+          "kind": "invariant:Inv",
+          "generated": 66951,
+          "distinct": 7695,
+          "queue": 999,
+          "depth": 11,
+          "trace_len": 11,
+          "exit": 12,
+          "ms": 134.98
+        }
+      },
+      {
+        "key": "UnicodeFunctionFingerprint.cfg",
+        "verdict_w1": "COUNT",
+        "verdict_bp0": "COUNT",
+        "verdict_auto": "COUNT",
+        "tlc": {
+          "kind": "ok",
+          "generated": 3,
+          "distinct": 1,
+          "queue": 0,
+          "depth": 1,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 828.17
+        },
+        "fasttlc_w1": {
+          "kind": "ok",
+          "generated": 4,
+          "distinct": 2,
+          "queue": 0,
+          "depth": 1,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 4.37
+        },
+        "fasttlc_bp0": {
+          "kind": "ok",
+          "generated": 4,
+          "distinct": 2,
+          "queue": 0,
+          "depth": 1,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 4.35
+        },
+        "fasttlc_auto": {
+          "kind": "ok",
+          "generated": 4,
+          "distinct": 2,
+          "queue": 0,
+          "depth": 1,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 4.71
+        }
+      },
+      {
+        "key": "UnicodeRecordFingerprint.cfg",
+        "verdict_w1": "COUNT",
+        "verdict_bp0": "COUNT",
+        "verdict_auto": "COUNT",
+        "tlc": {
+          "kind": "ok",
+          "generated": 3,
+          "distinct": 1,
+          "queue": 0,
+          "depth": 1,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 803.57
+        },
+        "fasttlc_w1": {
+          "kind": "ok",
+          "generated": 4,
+          "distinct": 2,
+          "queue": 0,
+          "depth": 1,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 3.73
+        },
+        "fasttlc_bp0": {
+          "kind": "ok",
+          "generated": 4,
+          "distinct": 2,
+          "queue": 0,
+          "depth": 1,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 3.29
+        },
+        "fasttlc_auto": {
+          "kind": "ok",
+          "generated": 4,
+          "distinct": 2,
+          "queue": 0,
+          "depth": 1,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 4.79
+        }
+      },
+      {
+        "key": "UnicodeStringFingerprint.cfg",
+        "verdict_w1": "COUNT",
+        "verdict_bp0": "COUNT",
+        "verdict_auto": "COUNT",
+        "tlc": {
+          "kind": "ok",
+          "generated": 3,
+          "distinct": 1,
+          "queue": 0,
+          "depth": 1,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 835.09
+        },
+        "fasttlc_w1": {
+          "kind": "ok",
+          "generated": 4,
+          "distinct": 2,
+          "queue": 0,
+          "depth": 1,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 3.18
+        },
+        "fasttlc_bp0": {
+          "kind": "ok",
+          "generated": 4,
+          "distinct": 2,
+          "queue": 0,
+          "depth": 1,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 4.17
+        },
+        "fasttlc_auto": {
+          "kind": "ok",
+          "generated": 4,
+          "distinct": 2,
+          "queue": 0,
+          "depth": 1,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 3.14
+        }
+      },
+      {
+        "key": "UserModuleOverride.cfg",
+        "verdict_w1": "KIND",
+        "verdict_bp0": "KIND",
+        "verdict_auto": "KIND",
+        "tlc": {
+          "kind": "ok",
+          "generated": 2,
+          "distinct": 1,
+          "queue": 0,
+          "depth": 1,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 848.88
+        },
+        "fasttlc_w1": {
+          "kind": "liveness",
+          "generated": 3,
+          "distinct": 2,
+          "queue": 0,
+          "depth": null,
+          "trace_len": 2,
+          "exit": 13,
+          "ms": 3.55
+        },
+        "fasttlc_bp0": {
+          "kind": "liveness",
+          "generated": 3,
+          "distinct": 2,
+          "queue": 0,
+          "depth": null,
+          "trace_len": 1,
+          "exit": 13,
+          "ms": 3.83
+        },
+        "fasttlc_auto": {
+          "kind": "liveness",
+          "generated": 3,
+          "distinct": 2,
+          "queue": 0,
+          "depth": null,
+          "trace_len": 2,
+          "exit": 13,
+          "ms": 2.92
+        }
+      },
+      {
+        "key": "ValueSemanticsAssume.cfg",
+        "verdict_w1": "KIND",
+        "verdict_bp0": "KIND",
+        "verdict_auto": "KIND",
+        "tlc": {
+          "kind": "ok",
+          "generated": 0,
+          "distinct": 0,
+          "queue": 0,
+          "depth": 0,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 1259.15
+        },
+        "fasttlc_w1": {
+          "kind": "error",
+          "generated": null,
+          "distinct": null,
+          "queue": null,
+          "depth": null,
+          "trace_len": 0,
+          "exit": 10,
+          "ms": 11.16,
+          "tail": "Error: Evaluating assumption line 211, col 8 to line 211, col 26 of module ValueSemanticsAssume failed."
+        },
+        "fasttlc_bp0": {
+          "kind": "error",
+          "generated": null,
+          "distinct": null,
+          "queue": null,
+          "depth": null,
+          "trace_len": 0,
+          "exit": 10,
+          "ms": 9.04,
+          "tail": "Error: Evaluating assumption line 211, col 8 to line 211, col 26 of module ValueSemanticsAssume failed."
+        },
+        "fasttlc_auto": {
+          "kind": "error",
+          "generated": null,
+          "distinct": null,
+          "queue": null,
+          "depth": null,
+          "trace_len": 0,
+          "exit": 10,
+          "ms": 8.02,
+          "tail": "Error: Evaluating assumption line 211, col 8 to line 211, col 26 of module ValueSemanticsAssume failed."
+        }
+      },
+      {
+        "key": "examples/SpanningTree/SpanTreeRandom.cfg",
+        "verdict_w1": "COUNT",
+        "verdict_bp0": "COUNT",
+        "verdict_auto": "PASS",
+        "tlc": {
+          "kind": "liveness",
+          "generated": 113475,
+          "distinct": 10280,
+          "queue": 0,
+          "depth": 6,
+          "trace_len": 6,
+          "exit": 13,
+          "ms": 6195.93
+        },
+        "fasttlc_w1": {
+          "kind": "liveness",
+          "generated": 1044320,
+          "distinct": 65396,
+          "queue": 0,
+          "depth": null,
+          "trace_len": 6,
+          "exit": 13,
+          "ms": 3388.82
+        },
+        "fasttlc_bp0": {
+          "kind": "liveness",
+          "generated": 1044320,
+          "distinct": 65396,
+          "queue": 0,
+          "depth": null,
+          "trace_len": 6,
+          "exit": 13,
+          "ms": 3363.19
+        },
+        "fasttlc_auto": {
+          "kind": "liveness",
+          "generated": 1044320,
+          "distinct": 65396,
+          "queue": 0,
+          "depth": null,
+          "trace_len": 6,
+          "exit": 13,
+          "ms": 3367.52
+        }
+      },
+      {
+        "key": "suite/test212.cfg",
+        "verdict_w1": "KIND",
+        "verdict_bp0": "KIND",
+        "verdict_auto": "KIND",
+        "tlc": {
+          "kind": "parse-error",
+          "generated": null,
+          "distinct": null,
+          "queue": null,
+          "depth": null,
+          "trace_len": 0,
+          "exit": 150,
+          "ms": 536.04,
+          "tail": "Semantic errors: | *** Errors: 6"
+        },
+        "fasttlc_w1": {
+          "kind": "ok",
+          "generated": 0,
+          "distinct": 0,
+          "queue": 0,
+          "depth": 0,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 3.85
+        },
+        "fasttlc_bp0": {
+          "kind": "ok",
+          "generated": 0,
+          "distinct": 0,
+          "queue": 0,
+          "depth": 0,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 4.04
+        },
+        "fasttlc_auto": {
+          "kind": "ok",
+          "generated": 0,
+          "distinct": 0,
+          "queue": 0,
+          "depth": 0,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 4.81
+        }
+      },
+      {
+        "key": "suite/test213.cfg",
+        "verdict_w1": "KIND",
+        "verdict_bp0": "KIND",
+        "verdict_auto": "KIND",
+        "tlc": {
+          "kind": "parse-error",
+          "generated": null,
+          "distinct": null,
+          "queue": null,
+          "depth": null,
+          "trace_len": 0,
+          "exit": 150,
+          "ms": 547.58,
+          "tail": "Semantic errors: | *** Errors: 5"
+        },
+        "fasttlc_w1": {
+          "kind": "ok",
+          "generated": 0,
+          "distinct": 0,
+          "queue": 0,
+          "depth": 0,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 4.03
+        },
+        "fasttlc_bp0": {
+          "kind": "ok",
+          "generated": 0,
+          "distinct": 0,
+          "queue": 0,
+          "depth": 0,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 3.18
+        },
+        "fasttlc_auto": {
+          "kind": "ok",
+          "generated": 0,
+          "distinct": 0,
+          "queue": 0,
+          "depth": 0,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 4.32
+        }
+      },
+      {
+        "key": "suite/test214.cfg",
+        "verdict_w1": "KIND",
+        "verdict_bp0": "KIND",
+        "verdict_auto": "KIND",
+        "tlc": {
+          "kind": "parse-error",
+          "generated": null,
+          "distinct": null,
+          "queue": null,
+          "depth": null,
+          "trace_len": 0,
+          "exit": 150,
+          "ms": 491.52,
+          "tail": "Semantic errors: | *** Errors: 1"
+        },
+        "fasttlc_w1": {
+          "kind": "ok",
+          "generated": 0,
+          "distinct": 0,
+          "queue": 0,
+          "depth": 0,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 3.3
+        },
+        "fasttlc_bp0": {
+          "kind": "ok",
+          "generated": 0,
+          "distinct": 0,
+          "queue": 0,
+          "depth": 0,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 2.63
+        },
+        "fasttlc_auto": {
+          "kind": "ok",
+          "generated": 0,
+          "distinct": 0,
+          "queue": 0,
+          "depth": 0,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 3.63
+        }
+      },
+      {
+        "key": "suite/test217.cfg",
+        "verdict_w1": "KIND",
+        "verdict_bp0": "KIND",
+        "verdict_auto": "KIND",
+        "tlc": {
+          "kind": "parse-error",
+          "generated": null,
+          "distinct": null,
+          "queue": null,
+          "depth": null,
+          "trace_len": 0,
+          "exit": 150,
+          "ms": 552.06,
+          "tail": "Semantic errors: | *** Errors: 2"
+        },
+        "fasttlc_w1": {
+          "kind": "ok",
+          "generated": 0,
+          "distinct": 0,
+          "queue": 0,
+          "depth": 0,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 4.08
+        },
+        "fasttlc_bp0": {
+          "kind": "ok",
+          "generated": 0,
+          "distinct": 0,
+          "queue": 0,
+          "depth": 0,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 3.84
+        },
+        "fasttlc_auto": {
+          "kind": "ok",
+          "generated": 0,
+          "distinct": 0,
+          "queue": 0,
+          "depth": 0,
+          "trace_len": 0,
+          "exit": 0,
+          "ms": 3.96
+        }
+      }
+    ]
+  }
+}

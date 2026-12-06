@@ -1,0 +1,74 @@
+[
+  {
+    "name": "valid_normal_handoff",
+    "jsonl": "traces/valid_normal_handoff.jsonl",
+    "tlc_cfg": "traces/valid_normal_handoff.tlc.cfg",
+    "length": 12,
+    "expected_conform": true,
+    "expected_fail_line": null,
+    "description": "12-step full-state valid turn lease handoff across w1 -> w2 -> w3 with wake-stop fence and 2 DB commits."
+  },
+  {
+    "name": "valid_stale_worker_fenced",
+    "jsonl": "traces/valid_stale_worker_fenced.jsonl",
+    "tlc_cfg": "traces/valid_stale_worker_fenced.tlc.cfg",
+    "length": 11,
+    "expected_conform": true,
+    "expected_fail_line": null,
+    "description": "11-step valid failover where GC-stalled w1 resumes after expiry and DB rejects its stale token."
+  },
+  {
+    "name": "valid_partial_db_rows",
+    "jsonl": "traces/valid_partial_db_rows.jsonl",
+    "tlc_cfg": "traces/valid_partial_db_rows.tlc.cfg",
+    "length": 10,
+    "expected_conform": true,
+    "expected_fail_line": null,
+    "description": "10-step partial observation trace containing only Postgres row columns (workerToken/workerState omitted)."
+  },
+  {
+    "name": "tampered_split_brain_write",
+    "jsonl": "traces/tampered_split_brain_write.jsonl",
+    "tlc_cfg": "traces/tampered_split_brain_write.tlc.cfg",
+    "length": 8,
+    "expected_conform": false,
+    "expected_fail_line": 8,
+    "description": "Tampered trace: stalled worker w1 bypasses fencing token and commits row at line 8 while w2 holds epoch 2."
+  },
+  {
+    "name": "tampered_epoch_rollback",
+    "jsonl": "traces/tampered_epoch_rollback.jsonl",
+    "tlc_cfg": "traces/tampered_epoch_rollback.tlc.cfg",
+    "length": 6,
+    "expected_conform": false,
+    "expected_fail_line": 6,
+    "description": "Tampered trace: database fencing epoch regresses from 1 to 0 at line 6."
+  },
+  {
+    "name": "tampered_lease_hijack",
+    "jsonl": "traces/tampered_lease_hijack.jsonl",
+    "tlc_cfg": "traces/tampered_lease_hijack.tlc.cfg",
+    "length": 3,
+    "expected_conform": false,
+    "expected_fail_line": 3,
+    "description": "Tampered trace: worker w2 hijacks active lease directly from w1 at line 3 without release or expiry."
+  },
+  {
+    "name": "tampered_phantom_write",
+    "jsonl": "traces/tampered_phantom_write.jsonl",
+    "tlc_cfg": "traces/tampered_phantom_write.tlc.cfg",
+    "length": 2,
+    "expected_conform": false,
+    "expected_fail_line": 2,
+    "description": "Tampered trace: database row mutates at line 2 without any worker acquiring the lease."
+  },
+  {
+    "name": "tampered_bad_init",
+    "jsonl": "traces/tampered_bad_init.jsonl",
+    "tlc_cfg": "traces/tampered_bad_init.tlc.cfg",
+    "length": 2,
+    "expected_conform": false,
+    "expected_fail_line": 1,
+    "description": "Tampered trace: initial row state at line 1 violates Init (leaseEpoch = 2 instead of 0)."
+  }
+]

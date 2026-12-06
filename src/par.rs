@@ -442,7 +442,9 @@ impl Host for GuardHost {
 /// the module sources the main thread read.
 pub fn model_factory(root_name: String, cfg_text: String, sources: Vec<(String, String)>) -> Arc<dyn Fn() -> R<Model> + Send + Sync> {
     let sources = Arc::new(sources);
+    let strict = crate::modules::strict_sany_enabled();
     Arc::new(move || {
+        let _strict_guard = crate::modules::StrictSanyGuard::enter(strict);
         let cfg = crate::cfg::parse_config(&cfg_text)?;
         let src = sources.clone();
         let resolve: crate::modules::SourceResolver = Box::new(move |name: &str| src.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone()));
