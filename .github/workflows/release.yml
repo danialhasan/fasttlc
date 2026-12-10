@@ -78,7 +78,7 @@ jobs:
             os: ubuntu-24.04
             expected_arch: x86_64
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-latest
             expected_arch: arm64
     steps:
       - uses: actions/checkout@v4
@@ -117,6 +117,7 @@ jobs:
       - name: Build release binary
         env:
           TARGET: ${{ matrix.target }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: cargo build --release --locked --bin fasttlc --target "${TARGET}"
 
       - name: Smoke test binary

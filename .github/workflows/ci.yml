@@ -26,7 +26,7 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -42,6 +42,7 @@ jobs:
       - name: Build release binary
         env:
           TARGET: ${{ matrix.target }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: cargo build --release --locked --bin fasttlc --target "${TARGET}"
 
       - name: Smoke test binary
