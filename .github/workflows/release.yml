@@ -1,0 +1,280 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to build and attach release assets to (e.g. v0.6.1)'
+        required: true
+        type: string
+      preserve_existing_assets:
+        description: 'Keep already-published target tarballs untouched on an existing release'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+      preserve_existing_assets: ${{ steps.meta.outputs.preserve_existing_assets }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRESERVE: ${{ inputs.preserve_existing_assets }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+            PRESERVE="${INPUT_PRESERVE:-true}"
+          else
+            TAG="${REF_NAME}"
+            PRESERVE="false"
+          fi
+
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: invalid release tag '${TAG}'" >&2
+            exit 1
+          fi
+
+          COMMIT_SHA="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          echo "Resolved release tag ${TAG} -> ${COMMIT_SHA} (preserve_existing_assets=${PRESERVE})"
+          {
+            echo "tag=${TAG}"
+            echo "commit_sha=${COMMIT_SHA}"
+            echo "preserve_existing_assets=${PRESERVE}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            expected_arch: x86_64
+          - target: aarch64-apple-darwin
+            os: macos-15
+            expected_arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit_sha }}
+
+      - name: Verify runner architecture and crate version
+        id: check
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          EXPECTED_ARCH: ${{ matrix.expected_arch }}
+        run: |
+          set -euo pipefail
+          ACTUAL_ARCH="$(uname -m)"
+          if [ "${ACTUAL_ARCH}" != "${EXPECTED_ARCH}" ]; then
+            echo "ERROR: expected runner arch ${EXPECTED_ARCH}, got ${ACTUAL_ARCH}" >&2
+            exit 1
+          fi
+
+          CARGO_VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [ "${RELEASE_TAG}" != "v${CARGO_VERSION}" ]; then
+            echo "ERROR: release tag ${RELEASE_TAG} does not match Cargo.toml version v${CARGO_VERSION}" >&2
+            exit 1
+          fi
+          echo "version=${CARGO_VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust unit tests
+        run: cargo test --lib --locked
+
+      - name: Build release binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --bin fasttlc --target "${TARGET}"
+
+      - name: Smoke test binary
+        env:
+          TARGET: ${{ matrix.target }}
+          CARGO_VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/fasttlc"
+          file "${BIN}"
+          if [ "$(uname -s)" = "Linux" ]; then
+            ldd "${BIN}"
+          fi
+
+          GOT_VERSION="$("${BIN}" --version)"
+          echo "Binary version: ${GOT_VERSION}"
+          test "${GOT_VERSION}" = "fasttlc ${CARGO_VERSION}"
+
+          QUEUE_OUT="$("${BIN}" -workers auto benchmarks/models/Queue/Queue.tla)"
+          echo "${QUEUE_OUT}"
+          grep -q "87361 states generated, 44044 distinct states found" <<< "${QUEUE_OUT}"
+
+          "${BIN}" --strict-sany -workers auto benchmarks/models/Queue/Queue.tla >/dev/null
+
+          set +e
+          COUNTER_OUT="$("${BIN}" examples/Counter.tla 2>&1)"
+          COUNTER_RC=$?
+          set -e
+          test "${COUNTER_RC}" -eq 12
+          grep -q "Invariant NeverFour is violated." <<< "${COUNTER_OUT}"
+
+      - name: Package and verify release tarball
+        env:
+          TARGET: ${{ matrix.target }}
+          CARGO_VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$(mktemp -d)"
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "${STAGE_DIR}" "${VERIFY_DIR}"' EXIT
+
+          cp "target/${TARGET}/release/fasttlc" "${STAGE_DIR}/fasttlc"
+          chmod 0755 "${STAGE_DIR}/fasttlc"
+
+          ARCHIVE="fasttlc-${TARGET}.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "${ARCHIVE}" -C "${STAGE_DIR}" fasttlc
+          tar -tzvf "${ARCHIVE}"
+
+          CONTENTS="$(tar -tzf "${ARCHIVE}")"
+          if [ "${CONTENTS}" != "fasttlc" ]; then
+            echo "ERROR: expected archive to contain only 'fasttlc', got: ${CONTENTS}" >&2
+            exit 1
+          fi
+
+          tar -xzf "${ARCHIVE}" -C "${VERIFY_DIR}"
+          test -x "${VERIFY_DIR}/fasttlc"
+          test "$("${VERIFY_DIR}/fasttlc" --version)" = "fasttlc ${CARGO_VERSION}"
+          "${VERIFY_DIR}/fasttlc" -workers auto benchmarks/models/Queue/Queue.tla >/dev/null
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: fasttlc-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Upload release tarballs and SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          PRESERVE_EXISTING: ${{ needs.resolve.outputs.preserve_existing_assets }}
+        run: |
+          set -euo pipefail
+          for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+            test -f "dist/fasttlc-${target}.tar.gz"
+          done
+
+          mkdir -p final
+
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            EXISTING_ASSETS="$(gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"
+            for f in dist/fasttlc-*.tar.gz; do
+              name="$(basename "${f}")"
+              if [ "${PRESERVE_EXISTING}" = "true" ] && grep -Fxq "${name}" <<< "${EXISTING_ASSETS}"; then
+                echo "Preserving existing release asset: ${name}"
+                gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --pattern "${name}" --dir final --clobber
+              else
+                echo "Uploading release asset: ${name}"
+                gh release upload "${RELEASE_TAG}" "${f}" --repo "${GITHUB_REPOSITORY}" --clobber
+                cp "${f}" "final/${name}"
+              fi
+            done
+
+            while IFS= read -r existing_name; do
+              case "${existing_name}" in
+                fasttlc-*.tar.gz)
+                  if [ ! -f "final/${existing_name}" ]; then
+                    echo "Including existing release asset in SHA256SUMS.txt: ${existing_name}"
+                    gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --pattern "${existing_name}" --dir final --clobber
+                  fi
+                  ;;
+              esac
+            done <<< "${EXISTING_ASSETS}"
+
+            (cd final && LC_ALL=C sha256sum fasttlc-*.tar.gz > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+            cat final/SHA256SUMS.txt
+            gh release upload "${RELEASE_TAG}" final/SHA256SUMS.txt --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            cp dist/fasttlc-*.tar.gz final/
+            (cd final && LC_ALL=C sha256sum fasttlc-*.tar.gz > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+            cat final/SHA256SUMS.txt
+            gh release create "${RELEASE_TAG}" final/fasttlc-*.tar.gz final/SHA256SUMS.txt \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${RELEASE_TAG}" \
+              --generate-notes
+          fi
+
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import tempfile
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["RELEASE_TAG"]
+          sums = open("final/SHA256SUMS.txt", "r", encoding="utf-8").read().strip()
+          sha_block = f"### SHA256\n\n```text\n{sums}\n```"
+
+          body = subprocess.check_output(
+              ["gh", "release", "view", tag, "--repo", repo, "--json", "body", "--jq", ".body"],
+              text=True,
+          )
+          pattern = re.compile(r"### SHA256\s*\n+(?:```[^\n]*\n.*?\n```|`[^`\n]+`)", re.DOTALL)
+          if pattern.search(body):
+              new_body = pattern.sub(lambda _: sha_block, body, count=1)
+          else:
+              new_body = body.rstrip() + "\n\n" + sha_block + "\n"
+
+          if new_body != body:
+              with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
+                  tf.write(new_body)
+                  notes_path = tf.name
+              try:
+                  subprocess.check_call(
+                      ["gh", "release", "edit", tag, "--repo", repo, "--notes-file", notes_path]
+                  )
+              finally:
+                  os.unlink(notes_path)
+          PY
