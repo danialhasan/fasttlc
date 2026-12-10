@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build & Test (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust unit tests
+        run: cargo test --lib --locked
+
+      - name: Build release binary
+        env:
+          TARGET: ${{ matrix.target }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo build --release --locked --bin fasttlc --target "${TARGET}"
+
+      - name: Smoke test binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/fasttlc"
+          CARGO_VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+
+          GOT_VERSION="$("${BIN}" --version)"
+          echo "Binary version: ${GOT_VERSION}"
+          test "${GOT_VERSION}" = "fasttlc ${CARGO_VERSION}"
+
+          QUEUE_OUT="$("${BIN}" -workers auto benchmarks/models/Queue/Queue.tla)"
+          echo "${QUEUE_OUT}"
+          grep -q "87361 states generated, 44044 distinct states found" <<< "${QUEUE_OUT}"
+
+          "${BIN}" --strict-sany -workers auto benchmarks/models/Queue/Queue.tla >/dev/null
+
+          set +e
+          COUNTER_OUT="$("${BIN}" examples/Counter.tla 2>&1)"
+          COUNTER_RC=$?
+          set -e
+          test "${COUNTER_RC}" -eq 12
+          grep -q "Invariant NeverFour is violated." <<< "${COUNTER_OUT}"
+
+  verify-receipts:
+    name: Verify Benchmark Receipts & Docs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run verify_numbers self-test
+        run: python3 benchmarks/verify_numbers.py --self-test

@@ -12,6 +12,9 @@
 # Homebrew (macOS Apple Silicon)
 brew install danialhasan/tap/fasttlc
 
+# Direct binary (Linux x86_64)
+curl -fsSL https://github.com/danialhasan/fasttlc/releases/latest/download/fasttlc-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C ~/.local/bin
+
 # Direct binary (macOS Apple Silicon)
 curl -fsSL https://github.com/danialhasan/fasttlc/releases/latest/download/fasttlc-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/bin
 
