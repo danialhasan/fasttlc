@@ -1,11 +1,14 @@
 use fasttlc::cfg::parse_config;
-use fasttlc::cli::{parse_cli_args, parse_jvm_prop};
+use fasttlc::cli::{parse_cli_args, parse_jvm_prop, run_cli, run_java_shim};
 use fasttlc::checker::LnCheck;
+use fasttlc::host::Host;
 use fasttlc::value::Value;
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -683,4 +686,498 @@ fn f58_f59_json_stdout_clean_and_failed_dump_nonzero() {
     assert_eq!(exit_code(&ok), 0, "stdout={} stderr={}", stdout_str(&ok), stderr_str(&ok));
     assert_single_json_object(&stdout_str(&ok));
     assert!(d.path().join("ok_states.dump").exists(), "expected ok_states.dump to be written");
+}
+
+// -----------------------------------------------------------------------------
+// R-03: Carriage-return (\r and \r\n) line endings terminate \* comments in .cfg
+// -----------------------------------------------------------------------------
+#[test]
+fn r03_cfg_cr_and_crlf_line_endings_terminate_comments() {
+    // Unit-level checks: standalone CR and CRLF after \* comment preserve following directives.
+    let cr_cfg = "INIT Init NEXT Next CHECK_DEADLOCK FALSE \\* comment\rINVARIANT NeverFour\r";
+    let parsed_cr = parse_config(cr_cfg).expect("parse CR cfg");
+    assert_eq!(parsed_cr.init.as_deref(), Some("Init"));
+    assert_eq!(parsed_cr.next.as_deref(), Some("Next"));
+    assert_eq!(parsed_cr.check_deadlock, Some(false));
+    assert_eq!(parsed_cr.invariants, vec!["NeverFour"]);
+
+    let crlf_cfg = "INIT Init NEXT Next CHECK_DEADLOCK FALSE \\* comment\r\nINVARIANT NeverFour\r\n";
+    let parsed_crlf = parse_config(crlf_cfg).expect("parse CRLF cfg");
+    assert_eq!(parsed_crlf.invariants, vec!["NeverFour"]);
+
+    // CR inside a string literal must still be rejected as an unterminated string literal.
+    assert!(parse_config("CONSTANT S = \"line1\rline2\"\rINIT Init\rNEXT Next\r").is_err());
+
+    // Block comment with CR line breaks still tracks line numbers accurately.
+    let err_msg = parse_config("(* line1\rline2 *)\rBAD_KEYWORD\r").err().unwrap();
+    let msg = format!("{:?}", err_msg);
+    assert!(msg.contains("at line 3"), "expected line 3 after CR block comment, got: {}", msg);
+
+    // End-to-end check with a CR-terminated .cfg file: NeverFour must fire (exit 12), not be swallowed.
+    let d = TempDir::new("r03");
+    d.write("M.tla", TEMPLATE_C_TLA);
+    d.write_bytes("cr.cfg", cr_cfg.as_bytes());
+    let out = run_bin(d.path(), &["-json", "-config", "cr.cfg", "M.tla"]);
+    assert_eq!(exit_code(&out), 12, "CR .cfg swallowed INVARIANT NeverFour:\nstdout={}\nstderr={}", stdout_str(&out), stderr_str(&out));
+    assert_single_json_object(&stdout_str(&out));
+    assert!(stdout_str(&out).contains("\"name\":\"NeverFour\""), "stdout={}", stdout_str(&out));
+
+    // Exact stdin /dev/fd/0 pipe repro on Unix.
+    #[cfg(unix)]
+    if Path::new("/dev/fd/0").exists() {
+        use std::io::Write;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fasttlc"))
+            .current_dir(d.path())
+            .args(["-json", "-config", "/dev/fd/0", "M.tla"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fasttlc with stdin");
+        child.stdin.as_mut().unwrap().write_all(cr_cfg.as_bytes()).expect("write CR cfg to stdin");
+        let pipe_out = child.wait_with_output().expect("wait fasttlc");
+        assert_eq!(
+            exit_code(&pipe_out),
+            12,
+            "stdin /dev/fd/0 CR repro failed:\nstdout={}\nstderr={}",
+            stdout_str(&pipe_out),
+            stderr_str(&pipe_out)
+        );
+        assert_single_json_object(&stdout_str(&pipe_out));
+        assert!(stdout_str(&pipe_out).contains("\"name\":\"NeverFour\""), "stdout={}", stdout_str(&pipe_out));
+    }
+}
+
+// -----------------------------------------------------------------------------
+// R-07 (F-14): Reject parameter/argument list before `<-` substitution arrow
+// -----------------------------------------------------------------------------
+#[test]
+fn r07_reject_argument_list_before_substitution_arrow() {
+    for bad in [
+        "SPECIFICATION Spec\nCONSTANT NeverFour(0) <- TypeOK\nINVARIANT NeverFour\nCHECK_DEADLOCK FALSE\n",
+        "INIT Init\nNEXT Next\nCONSTANT F(1, 2) <- G\n",
+        "INIT Init\nNEXT Next\nCONSTANT F(\"a\") <- [M] G\n",
+        "INIT Init\nNEXT Next\nCONSTANT F() <- G\n",
+    ] {
+        assert!(parse_config(bad).is_err(), "expected config parse error for:\n{}", bad);
+    }
+
+    // Valid table constant `F(0) = 1` and plain substitution `F <- G` remain accepted.
+    assert!(parse_config("INIT Init\nNEXT Next\nCONSTANT F(0) = 1\nCONSTANT A <- B\n").is_ok());
+
+    // End-to-end check: `CONSTANT NeverFour(0) <- TypeOK` must fail with exit 151 (matches Java TLC ModelConfig).
+    let d = TempDir::new("r07");
+    d.write("M.tla", TEMPLATE_C_TLA);
+    d.write("M.cfg", "SPECIFICATION Spec\nCONSTANT NeverFour(0) <- TypeOK\nINVARIANT NeverFour\nCHECK_DEADLOCK FALSE\n");
+    let out = run_bin(d.path(), &["-json", "M.tla"]);
+    assert_eq!(exit_code(&out), 151, "stdout={} stderr={}", stdout_str(&out), stderr_str(&out));
+    assert_single_json_object(&stdout_str(&out));
+    assert!(stdout_str(&out).contains("\"kind\":\"config\""), "stdout={}", stdout_str(&out));
+}
+
+// -----------------------------------------------------------------------------
+// N-7: TYPE and TYPE_CONSTRAINT match live Java TLC ModelConfig (rejected, exit 151)
+// -----------------------------------------------------------------------------
+#[test]
+fn n7_type_and_type_constraint_match_java_tlc_rejection() {
+    // Verified against live Java TLC (tlc2.tool.impl.ModelConfig): neither TYPE nor TYPE_CONSTRAINT
+    // is a recognized keyword; both fail with exit 151 even when referencing a valid defined operator.
+    let d = TempDir::new("n7");
+    d.write("M.tla", TEMPLATE_C_TLA);
+
+    for directive in ["TYPE TypeOK\n", "TYPE_CONSTRAINT TypeOK\n"] {
+        d.write("M.cfg", &format!("{}{}", TEMPLATE_C_CFG, directive));
+        let out = run_bin(d.path(), &["-json", "M.tla"]);
+        assert_eq!(exit_code(&out), 151, "directive={} stdout={}", directive, stdout_str(&out));
+        assert_single_json_object(&stdout_str(&out));
+        assert!(stdout_str(&out).contains("\"kind\":\"config\""), "stdout={}", stdout_str(&out));
+    }
+}
+
+struct MemHost {
+    files: HashMap<String, Vec<u8>>,
+    out: RefCell<String>,
+    err: RefCell<String>,
+}
+
+impl MemHost {
+    fn new(files: HashMap<String, Vec<u8>>) -> Self {
+        Self { files, out: RefCell::new(String::new()), err: RefCell::new(String::new()) }
+    }
+}
+
+impl Host for MemHost {
+    fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.files.get(path).cloned().ok_or_else(|| format!("missing {}", path))
+    }
+    fn write_file(&self, _: &str, _: &[u8]) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    fn append_file(&self, _: &str, _: &[u8]) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.files.contains_key(path)
+    }
+    fn env(&self) -> Vec<(String, String)> {
+        vec![]
+    }
+    fn exec(&self, _: &[String], _: Option<&[(String, String)]>) -> Result<(i32, String, String), String> {
+        Err("no exec".into())
+    }
+    fn print(&self, s: &str) {
+        self.out.borrow_mut().push_str(s);
+    }
+    fn eprint(&self, s: &str) {
+        self.err.borrow_mut().push_str(s);
+    }
+    fn now_ms(&self) -> f64 {
+        0.0
+    }
+}
+
+// -----------------------------------------------------------------------------
+// R-09 (F-22): `conform` receives `-D` JVM props and `CDOT` never leaks across embedded runs
+// -----------------------------------------------------------------------------
+#[test]
+fn r09_conform_propagates_d_props_and_cdot_does_not_leak() {
+    // 1. `fasttlc java -Dmode=prod tlc2.TLC conform ...` propagates `-Dmode` into TLCGet("-Dmode").
+    let d = TempDir::new("r09");
+    d.write(
+        "PropMod.tla",
+        "---- MODULE PropMod ----\nEXTENDS TLC\nVARIABLE x\nInit == x = TLCGet(\"-Dmode\")\nNext == UNCHANGED x\n====\n",
+    );
+    d.write("PropMod.cfg", "INIT Init\nNEXT Next\n");
+    d.write("trace.jsonl", "{\"state\":{\"x\":\"prod\"}}\n");
+
+    let ok = run_bin(
+        d.path(),
+        &["java", "-Dmode=prod", "tlc2.TLC", "conform", "-json", "-trace", "trace.jsonl", "PropMod.tla"],
+    );
+    assert_eq!(exit_code(&ok), 0, "stdout={} stderr={}", stdout_str(&ok), stderr_str(&ok));
+    assert_single_json_object(&stdout_str(&ok));
+    assert!(stdout_str(&ok).contains("\"status\":\"conforms\""), "stdout={}", stdout_str(&ok));
+
+    let mismatch = run_bin(
+        d.path(),
+        &["java", "-Dmode=staging", "tlc2.TLC", "conform", "-json", "-trace", "trace.jsonl", "PropMod.tla"],
+    );
+    assert_eq!(exit_code(&mismatch), 20, "stdout={} stderr={}", stdout_str(&mismatch), stderr_str(&mismatch));
+    assert_single_json_object(&stdout_str(&mismatch));
+
+    // 2. Sequential embedded runs in the same process must never leak `CDOT = true` across runs.
+    let mut files = HashMap::new();
+    files.insert(
+        "/CdotSpec.tla".into(),
+        b"---- MODULE CdotSpec ----\nVARIABLE x\nInit == x = 0\nA == x = 0 /\\ x' = 1\nB == x = 1 /\\ x' = 2\nNext == (A \\cdot B) \\/ (x = 2 /\\ x' = 2)\n====\n"
+            .to_vec(),
+    );
+    files.insert("/CdotSpec.cfg".into(), b"INIT Init\nNEXT Next\n".to_vec());
+
+    // Run 1 via direct CLI with `-Dtlc2.tool.impl.Tool.cdot=true` succeeds.
+    let h1 = Rc::new(MemHost::new(files.clone()));
+    let rc1 = run_cli(
+        &["-Dtlc2.tool.impl.Tool.cdot=true".into(), "-json".into(), "/CdotSpec.tla".into()],
+        h1.clone(),
+        &[],
+    );
+    assert_eq!(rc1, 0, "run 1 with cdot=true should succeed, out={}", h1.out.borrow());
+    assert!(!fasttlc::eval::cdot_enabled(), "CDOT must be restored to false after run 1");
+
+    // Run 2 without cdot option must fail (CDOT must NOT leak from run 1).
+    let h2 = Rc::new(MemHost::new(files.clone()));
+    let rc2 = run_cli(&["-json".into(), "/CdotSpec.tla".into()], h2.clone(), &[]);
+    assert_eq!(rc2, 75, "run 2 without cdot must fail, out={}", h2.out.borrow());
+    assert!(h2.out.borrow().contains("action composition"), "out={}", h2.out.borrow());
+
+    // Run 3 via `run_java_shim` with `-Dtlc2.tool.impl.Tool.cdot=true` succeeds and restores CDOT on return.
+    let h3 = Rc::new(MemHost::new(files.clone()));
+    let rc3 = run_java_shim(
+        &["-Dtlc2.tool.impl.Tool.cdot=true".into(), "tlc2.TLC".into(), "-json".into(), "/CdotSpec.tla".into()],
+        h3.clone(),
+    );
+    assert_eq!(rc3, 0, "java shim run with cdot=true should succeed, out={}", h3.out.borrow());
+    assert!(!fasttlc::eval::cdot_enabled(), "CDOT must be restored to false after java shim run");
+
+    // Run 4 without cdot option still fails cleanly.
+    let h4 = Rc::new(MemHost::new(files));
+    let rc4 = run_cli(&["-json".into(), "/CdotSpec.tla".into()], h4.clone(), &[]);
+    assert_eq!(rc4, 75, "run 4 after java shim must not inherit cdot=true, out={}", h4.out.borrow());
+}
+
+// -----------------------------------------------------------------------------
+// R-23 (F-57): EC 2118 / 2256 -> 255 AND missing/malformed .cfg never misclassified by filename
+// -----------------------------------------------------------------------------
+#[test]
+fn r23_ec_2118_2256_exit_255_and_structured_cfg_error_classification() {
+    let d = TempDir::new("r23");
+    d.write("M.tla", TEMPLATE_C_TLA);
+
+    // 1. EC 2118 (no state satisfying initial predicate in simulation) -> exit 255 (matches Java TLC).
+    d.write("EmptyInit.tla", "---- MODULE EmptyInit ----\nVARIABLE n\nInit == n \\in {}\nNext == UNCHANGED n\n====\n");
+    d.write("EmptyInit.cfg", "INIT Init\nNEXT Next\n");
+    let sim2118 = run_bin(d.path(), &["-json", "-simulate", "num=1", "EmptyInit.tla"]);
+    assert_eq!(exit_code(&sim2118), 255, "EC 2118 stdout={}", stdout_str(&sim2118));
+    assert_single_json_object(&stdout_str(&sim2118));
+
+    d.write("InitFalse.cfg", "INIT Init\nNEXT Next\nCONSTANT Init = FALSE\n");
+    let sim2118_const = run_bin(d.path(), &["-json", "-simulate", "num=1", "-config", "InitFalse.cfg", "M.tla"]);
+    assert_eq!(exit_code(&sim2118_const), 255, "EC 2118 (Init=FALSE) stdout={}", stdout_str(&sim2118_const));
+    assert_single_json_object(&stdout_str(&sim2118_const));
+
+    // 2. EC 2256 (all initial states filtered out by CONSTRAINT in simulation) -> exit 255 (matches Java TLC).
+    d.write("BadC.tla", "---- MODULE BadC ----\nVARIABLE n\nInit == n = 0\nNext == UNCHANGED n\nNever == n = 1\n====\n");
+    d.write("BadC.cfg", "INIT Init\nNEXT Next\nCONSTRAINT Never\n");
+    let sim2256 = run_bin(d.path(), &["-json", "-simulate", "num=1", "BadC.tla"]);
+    assert_eq!(exit_code(&sim2256), 255, "EC 2256 stdout={}", stdout_str(&sim2256));
+    assert_single_json_object(&stdout_str(&sim2256));
+
+    // 3. Missing config whose filename contains "is not a state predicate" must return 151 (NOT 76).
+    for args in [
+        vec!["-json", "-config", "is not a state predicate.cfg", "M.tla"],
+        vec!["-config", "is not a state predicate.cfg", "M.tla"],
+        vec![
+            "-json",
+            "-config",
+            "The invariant Inv is not a state predicate (it has primed variables or temporal operators).cfg",
+            "M.tla",
+        ],
+    ] {
+        let out = run_bin(d.path(), &args);
+        assert_eq!(exit_code(&out), 151, "args={:?}\nstdout={}\nstderr={}", args, stdout_str(&out), stderr_str(&out));
+        if args.contains(&"-json") {
+            assert_single_json_object(&stdout_str(&out));
+        }
+    }
+
+    // 4. Config parse error containing "is not a state predicate" inside a literal still returns 151.
+    d.write("BadStr.cfg", "INIT Init\nNEXT Next\nCHECK_DEADLOCK \"is not a state predicate\"\n");
+    let bad_parse = run_bin(d.path(), &["-json", "-config", "BadStr.cfg", "M.tla"]);
+    assert_eq!(exit_code(&bad_parse), 151, "stdout={}", stdout_str(&bad_parse));
+    assert_single_json_object(&stdout_str(&bad_parse));
+
+    // 5. Genuine non-state-predicate INVARIANT still exits 76.
+    d.write("PrimedInv.tla", "---- MODULE PrimedInv ----\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == x' = 0\n====\n");
+    d.write("PrimedInv.cfg", "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    assert_eq!(exit_code(&run_bin(d.path(), &["-json", "PrimedInv.tla"])), 76);
+    assert_eq!(exit_code(&run_bin(d.path(), &["PrimedInv.tla"])), 76);
+}
+
+// -----------------------------------------------------------------------------
+// R-24 (F-59) & N-11: Reject `-dump` combined with `-simulate` during CLI parsing
+// -----------------------------------------------------------------------------
+#[test]
+fn r24_n11_reject_dump_combined_with_simulate() {
+    let d = TempDir::new("r24");
+    d.write("M.tla", TEMPLATE_C_TLA);
+    d.write("M.cfg", "INIT Init\nNEXT Next\n");
+
+    let cases: &[&[&str]] = &[
+        &["-json", "-simulate", "num=1", "-depth", "1", "-dump", "/dev/null/impossible", "M.tla"],
+        &["-simulate", "num=1", "-depth", "1", "-dump", "/dev/null/impossible", "M.tla"],
+        &["-json", "-dump", "out", "-simulate", "num=1", "M.tla"],
+        &["-json", "-dump", "dot", "out.dot", "-simulate", "M.tla"],
+        &["-dump", "dot,actionlabels", "out.dot", "-simulate", "num=1", "-json", "M.tla"],
+    ];
+
+    for args in cases {
+        let out = run_bin(d.path(), args);
+        assert_eq!(exit_code(&out), 1, "expected exit 1 for {:?}\nstdout={}\nstderr={}", args, stdout_str(&out), stderr_str(&out));
+        if args.contains(&"-json") {
+            let s = stdout_str(&out);
+            assert_single_json_object(&s);
+            assert!(s.contains("\"status\":\"cli-error\""), "stdout={}", s);
+            assert!(s.contains("-dump") && s.contains("-simulate"), "stdout={}", s);
+        } else {
+            assert!(stdout_str(&out).contains("-dump") && stdout_str(&out).contains("-simulate"), "stdout={}", stdout_str(&out));
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// N-10: `-json` pre-scan skips operands of options taking arguments
+// -----------------------------------------------------------------------------
+#[test]
+fn n10_json_prescan_skips_option_operands() {
+    let d = TempDir::new("n10");
+    d.write("M.tla", TEMPLATE_C_TLA);
+    d.write("M.cfg", TEMPLATE_C_CFG);
+
+    // 1. `-config -json M.tla` treats `-json` strictly as config filename, NOT JSON output mode.
+    let cfg_missing = run_bin(d.path(), &["-config", "-json", "M.tla"]);
+    assert_eq!(exit_code(&cfg_missing), 151, "stdout={}", stdout_str(&cfg_missing));
+    let out_s = stdout_str(&cfg_missing);
+    assert!(!out_s.trim_start().starts_with('{'), "unexpected JSON output when -json is -config operand:\n{}", out_s);
+    assert!(out_s.contains("TLC2 Version"), "expected plain TLC output, got:\n{}", out_s);
+
+    // 2. When a config file literally named `-json` exists, `-config -json M.tla` runs in plain mode.
+    let d_lit = TempDir::new("n10-lit");
+    d_lit.write("M.tla", TEMPLATE_C_TLA);
+    d_lit.write("-json", TEMPLATE_C_CFG);
+    let lit_ok = run_bin(d_lit.path(), &["-config", "-json", "M.tla"]);
+    assert_eq!(exit_code(&lit_ok), 0, "stdout={} stderr={}", stdout_str(&lit_ok), stderr_str(&lit_ok));
+    assert!(!stdout_str(&lit_ok).trim_start().starts_with('{'), "stdout={}", stdout_str(&lit_ok));
+
+    // 3. `-json` passed as operand to other argument-taking options must NOT activate JSON error format.
+    let operand_cases: &[&[&str]] = &[
+        &["-workers", "-json", "M.tla"],
+        &["-fp", "-json", "M.tla"],
+        &["-fpbits", "-json", "M.tla"],
+        &["-fpmem", "-json", "M.tla"],
+        &["-maxSetSize", "-json", "M.tla"],
+        &["-coverage", "-json", "M.tla"],
+        &["-checkpoint", "-json", "M.tla"],
+        &["-suppressMessages", "-json", "M.tla"],
+        &["-depth", "-json", "M.tla"],
+        &["-seed", "-json", "M.tla"],
+        &["-aril", "-json", "M.tla"],
+        &["-lncheck", "-json", "M.tla"],
+        &["-store", "-json", "M.tla"],
+        &["-metadir", "-json", "-workers", "0", "M.tla"],
+        &["-teSpecOutDir", "-json", "-workers", "0", "M.tla"],
+        &["-dump", "-json", "-workers", "0", "M.tla"],
+        &["-dump", "dot", "-json", "-workers", "0", "M.tla"],
+        &["-dump", "dot,actionlabels", "-json", "-workers", "0", "M.tla"],
+        &["-inv", "-json", "M.tla"],
+        &["-loadTrace", "-json", "t.json", "M.tla"],
+        &["-loadTrace", "json", "-json", "M.tla"],
+    ];
+    for args in operand_cases {
+        let out = run_bin(d.path(), args);
+        assert_eq!(exit_code(&out), 1, "expected exit 1 for {:?}\nstdout={}", args, stdout_str(&out));
+        assert!(
+            !stdout_str(&out).trim_start().starts_with('{'),
+            "unexpected JSON format when -json was an operand in {:?}:\n{}",
+            args,
+            stdout_str(&out)
+        );
+    }
+
+    // 4. Genuine `-json` flag AFTER option operands still activates JSON error output.
+    let real_json_cases: &[&[&str]] = &[
+        &["-config", "-json", "-json", "-workers", "0", "M.tla"],
+        &["-workers", "0", "-json", "M.tla"],
+        &["-dump", "dot", "out.dot", "-workers", "0", "-json", "M.tla"],
+        &["-inv", "n # 4", "-json", "M.tla"],
+        &["-loadTrace", "json", "t.json", "-json", "M.tla"],
+    ];
+    for args in real_json_cases {
+        let out = run_bin(d.path(), args);
+        assert_eq!(exit_code(&out), 1, "expected exit 1 for {:?}\nstdout={}", args, stdout_str(&out));
+        assert_single_json_object(&stdout_str(&out));
+    }
+}
+
+// -----------------------------------------------------------------------------
+// N-12 & R-27: Strict UTF-8 & I/O error propagation when loading .tla modules
+// -----------------------------------------------------------------------------
+#[test]
+fn n12_r27_strict_utf8_and_unreadable_tla_modules_fail_closed() {
+    let d = TempDir::new("n12-r27");
+
+    // 1. Root .tla file containing invalid UTF-8 bytes must fail closed (exit 150), never lossy-decoded.
+    let mut bad_root = b"---- MODULE BadUtf8 ----\n\\* invalid byte: ".to_vec();
+    bad_root.push(0xff);
+    bad_root.extend_from_slice(b"\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n====\n");
+    d.write_bytes("BadUtf8.tla", &bad_root);
+    d.write("BadUtf8.cfg", TEMPLATE_M_CFG);
+
+    let bad_root_json = run_bin(d.path(), &["-json", "BadUtf8.tla"]);
+    assert_eq!(exit_code(&bad_root_json), 150, "stdout={} stderr={}", stdout_str(&bad_root_json), stderr_str(&bad_root_json));
+    assert_single_json_object(&stdout_str(&bad_root_json));
+    assert!(stdout_str(&bad_root_json).contains("invalid UTF-8"), "stdout={}", stdout_str(&bad_root_json));
+
+    let bad_root_plain = run_bin(d.path(), &["BadUtf8.tla"]);
+    assert_eq!(exit_code(&bad_root_plain), 150, "stdout={}", stdout_str(&bad_root_plain));
+    assert!(stdout_str(&bad_root_plain).contains("invalid UTF-8"), "stdout={}", stdout_str(&bad_root_plain));
+
+    // SANY / XMLExporter shim must also reject invalid UTF-8 .tla modules.
+    let sany_bad = run_bin(d.path(), &["java", "tla2sany.SANY", "BadUtf8.tla"]);
+    assert_ne!(exit_code(&sany_bad), 0, "SANY must reject invalid UTF-8 module, stdout={}", stdout_str(&sany_bad));
+    assert!(stdout_str(&sany_bad).contains("invalid UTF-8"), "stdout={}", stdout_str(&sany_bad));
+
+    // 2. Invalid UTF-8 in a local module shadowing a bundled module (`SequencesExt.tla`)
+    //    must NOT fall back to the bundled `SequencesExt` module!
+    let d_shadow = TempDir::new("n12-shadow");
+    d_shadow.write(
+        "UseSeq.tla",
+        "---- MODULE UseSeq ----\nEXTENDS SequencesExt\nVARIABLE s\nInit == s = <<1>>\nNext == UNCHANGED s\n====\n",
+    );
+    d_shadow.write("UseSeq.cfg", "INIT Init\nNEXT Next\n");
+    d_shadow.write_bytes("SequencesExt.tla", b"---- MODULE SequencesExt ----\n\\* \xff\n====\n");
+    let shadow_utf8 = run_bin(d_shadow.path(), &["-json", "UseSeq.tla"]);
+    assert_eq!(exit_code(&shadow_utf8), 150, "must not fall back to bundled SequencesExt: stdout={}", stdout_str(&shadow_utf8));
+    assert_single_json_object(&stdout_str(&shadow_utf8));
+    assert!(stdout_str(&shadow_utf8).contains("invalid UTF-8"), "stdout={}", stdout_str(&shadow_utf8));
+
+    // 3. Unreadable `.tla` module (directory named `SequencesExt.tla` -> EISDIR on every OS, plus chmod 000 on Unix)
+    //    must fail closed and NEVER fall back to bundled modules or a secondary `-DTLA-Library` directory.
+    let d_dir = TempDir::new("n12-eisdir");
+    d_dir.write(
+        "UseSeq.tla",
+        "---- MODULE UseSeq ----\nEXTENDS SequencesExt\nVARIABLE s\nInit == s = <<1>>\nNext == UNCHANGED s\n====\n",
+    );
+    d_dir.write("UseSeq.cfg", "INIT Init\nNEXT Next\n");
+    fs::create_dir(d_dir.path().join("SequencesExt.tla")).expect("create directory named SequencesExt.tla");
+    let eisdir = run_bin(d_dir.path(), &["-json", "UseSeq.tla"]);
+    assert_eq!(exit_code(&eisdir), 150, "directory SequencesExt.tla must fail closed, stdout={}", stdout_str(&eisdir));
+    assert_single_json_object(&stdout_str(&eisdir));
+    assert!(stdout_str(&eisdir).contains("Cannot read source file"), "stdout={}", stdout_str(&eisdir));
+
+    // Also verify no fallback to a valid `Helper.tla` in a secondary `-DTLA-Library` directory.
+    let d_lib = TempDir::new("n12-lib");
+    let primary = d_lib.path().join("primary");
+    let fallback = d_lib.path().join("fallback");
+    fs::create_dir_all(&primary).expect("mkdir primary");
+    fs::create_dir_all(&fallback).expect("mkdir fallback");
+    fs::write(
+        primary.join("Main.tla"),
+        "---- MODULE Main ----\nEXTENDS Helper\nVARIABLE x\nInit == x = Val\nNext == UNCHANGED x\n====\n",
+    )
+    .unwrap();
+    fs::write(primary.join("Main.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    fs::write(fallback.join("Helper.tla"), "---- MODULE Helper ----\nVal == 1\n====\n").unwrap();
+    // Invalid UTF-8 in primary/Helper.tla must NOT fall back to fallback/Helper.tla.
+    fs::write(primary.join("Helper.tla"), b"---- MODULE Helper ----\n\\* \xff\nVal == 1\n====\n").unwrap();
+
+    let lib_flag = format!("-DTLA-Library={}", fallback.to_str().unwrap());
+    let no_fallback_utf8 = run_bin(&primary, &["java", &lib_flag, "tlc2.TLC", "-json", "Main.tla"]);
+    assert_eq!(
+        exit_code(&no_fallback_utf8),
+        150,
+        "must not fall back to secondary library dir on invalid UTF-8: stdout={}",
+        stdout_str(&no_fallback_utf8)
+    );
+    assert_single_json_object(&stdout_str(&no_fallback_utf8));
+
+    // Unreadable chmod 000 primary/Helper.tla must NOT fall back to fallback/Helper.tla.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let hp = primary.join("Helper.tla");
+        fs::write(&hp, "---- MODULE Helper ----\nVal == 2\n====\n").unwrap();
+        fs::set_permissions(&hp, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        if fs::read(&hp).is_err() {
+            let no_fallback_perm = run_bin(&primary, &["java", &lib_flag, "tlc2.TLC", "-json", "Main.tla"]);
+            assert_eq!(
+                exit_code(&no_fallback_perm),
+                150,
+                "must not fall back to secondary library dir on unreadable file: stdout={}",
+                stdout_str(&no_fallback_perm)
+            );
+            assert_single_json_object(&stdout_str(&no_fallback_perm));
+            assert!(stdout_str(&no_fallback_perm).contains("Cannot read source file"), "stdout={}", stdout_str(&no_fallback_perm));
+        }
+        let _ = fs::set_permissions(&hp, fs::Permissions::from_mode(0o644));
+    }
+
+    // 4. `conform` also fails closed on invalid UTF-8 `.tla` modules (never lossy-decoded or bundled fallback).
+    d_shadow.write("trace.jsonl", "{\"state\":{\"s\":[1]}}\n");
+    let conform_bad = run_bin(d_shadow.path(), &["conform", "-json", "-trace", "trace.jsonl", "UseSeq.tla"]);
+    assert_eq!(
+        exit_code(&conform_bad),
+        150,
+        "conform must not fall back to bundled SequencesExt: stdout={}",
+        stdout_str(&conform_bad)
+    );
 }

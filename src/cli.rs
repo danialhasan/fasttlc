@@ -171,10 +171,13 @@ pub(crate) fn ec_exit_code(code: u32) -> Option<i32> {
         2132 => Some(14),
         // ERROR_SPEC_PARSE
         2171 | 3002 => Some(150),
-        // ERROR_CONFIG_PARSE (and simulation empty-init errors)
-        2118 | 2222..=2245 | 2256 | 2272..=2274 | 2280 | 2281 | 5001..=5007 => Some(151),
+        // ERROR_CONFIG_PARSE
+        2222..=2245 | 2272..=2274 | 2280 | 2281 | 5001..=5007 => Some(151),
         // FAILURE_LIVENESS_EVAL
         2253 => Some(77),
+        // Unmapped / general error codes in Java TLC EC.ExitStatus (default -> 255),
+        // including simulation empty-init (2118) and constraint-filtered empty-init (2256).
+        2118 | 2256 => Some(255),
         _ => None,
     }
 }
@@ -323,9 +326,19 @@ pub fn result_json_with(model: &Model, res: &CheckResult, extended: bool, counts
     o
 }
 
+fn is_invariant_level_config_error(msg: &str) -> bool {
+    let Some(rest) = msg.strip_prefix("The invariant ") else {
+        return false;
+    };
+    let Some(ident) = rest.strip_suffix(" is not a state predicate (it has primed variables or temporal operators).") else {
+        return false;
+    };
+    !ident.is_empty() && !ident.chars().any(char::is_whitespace)
+}
+
 fn setup_error_code(kind: &str, msg: &str) -> i32 {
     if kind == "config" {
-        if msg.contains("is not a state predicate") {
+        if is_invariant_level_config_error(msg) {
             76
         } else {
             151
@@ -335,7 +348,7 @@ fn setup_error_code(kind: &str, msg: &str) -> i32 {
     }
 }
 
-pub fn setup_error_json(e: &Fail) -> (String, i32) {
+fn setup_error_json_with_code(e: &Fail, code: Option<i32>) -> (String, i32) {
     let (kind, msg) = match e {
         Fail::Tla(t) => (t.kind, t.msg.clone()),
         Fail::Check { message, .. } => ("error", message.clone()),
@@ -346,7 +359,12 @@ pub fn setup_error_json(e: &Fail) -> (String, i32) {
     o.push_str(",\"message\":");
     json_str(&msg, &mut o);
     o.push('}');
-    (o, setup_error_code(kind, &msg))
+    let exit = code.unwrap_or_else(|| setup_error_code(kind, &msg));
+    (o, exit)
+}
+
+pub fn setup_error_json(e: &Fail) -> (String, i32) {
+    setup_error_json_with_code(e, None)
 }
 
 struct CliEvents<'r> {
@@ -553,6 +571,36 @@ impl Drop for JvmPropsGuard {
     }
 }
 
+struct CdotGuard {
+    prev: bool,
+}
+impl CdotGuard {
+    fn enter(enabled: bool) -> Self {
+        let prev = crate::eval::CDOT.swap(enabled, std::sync::atomic::Ordering::Relaxed);
+        Self { prev }
+    }
+}
+impl Drop for CdotGuard {
+    fn drop(&mut self) {
+        crate::eval::CDOT.store(self.prev, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+struct Tlc219NamesGuard {
+    prev: bool,
+}
+impl Tlc219NamesGuard {
+    fn enter(enabled: bool) -> Self {
+        let prev = TLC_2_19_NAMES.swap(enabled, std::sync::atomic::Ordering::Relaxed);
+        Self { prev }
+    }
+}
+impl Drop for Tlc219NamesGuard {
+    fn drop(&mut self) {
+        TLC_2_19_NAMES.store(self.prev, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Host wrapper used in `-json` mode so specification `Print`/`PrintT` output is routed to `stderr`
 /// and never corrupts the single JSON result object printed on `stdout`.
 struct StderrPrintHost(HostRef);
@@ -622,13 +670,60 @@ fn is_unsupported_fail_closed_flag(a: &str) -> bool {
         || a.eq_ignore_ascii_case("-dumpTrace")
 }
 
+/// Pre-scans `argv` for `-json` in flag position only, skipping operands consumed by other options.
+fn scan_json_flag(argv: &[String]) -> bool {
+    let mut i = 0;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        match a {
+            "-json" => return true,
+            "-workers" | "-config" | "-lncheck" | "-store" | "-depth" | "-seed" | "-aril" | "-fp" | "-fpbits" | "-fpmem" | "-maxSetSize"
+            | "-coverage" | "-checkpoint" | "-metadir" | "-teSpecOutDir" | "-suppressMessages" | "-inv" | "-invlevel" | "-dfid"
+            | "-recover" | "-messagesAsErrors" | "-userFile" => {
+                i += 1;
+            }
+            _ if a.eq_ignore_ascii_case("-postCondition") => {
+                i += 1;
+            }
+            _ if a.eq_ignore_ascii_case("-loadTrace") || a.eq_ignore_ascii_case("-dumpTrace") => {
+                i += 2;
+            }
+            "-dump" => {
+                if let Some(x) = argv.get(i + 1) {
+                    i += 1;
+                    let lower = x.to_ascii_lowercase();
+                    if !x.starts_with("class,") && (lower == "dot" || lower.starts_with("dot,")) && i + 1 < argv.len() {
+                        i += 1;
+                    }
+                }
+            }
+            "-simulate" => {
+                if argv.get(i + 1).is_some_and(|x| x.contains("stats=") || x.contains("file=") || x.contains("num=") || x.contains("sched")) {
+                    i += 1;
+                }
+            }
+            "-debugger" => {
+                if argv.get(i + 1).is_some_and(|x| {
+                    x.contains("port=") || x.contains("nosuspend") || x.contains("nohalt") || x.contains("suspend") || x.contains("halt")
+                }) {
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Parses and validates all `fasttlc` CLI flags and operands.
 pub fn parse_cli_args(argv: &[String], initial_props: &BTreeMap<String, String>) -> Result<Opts, CliExit> {
-    let json_requested = argv.iter().any(|a| a == "-json");
+    let json_requested = scan_json_flag(argv);
     let mut spec: Option<String> = None;
     let mut config: Option<String> = None;
     let (mut deadlock, mut tool, mut json, mut strict_sany) = (true, false, false, false);
     let mut dump: Option<Dump> = None;
+    let mut simulate = false;
     let mut workers: usize = 1;
     // EVERYSTATE_LNCHECK_FIRST: the number of expanded states at the first periodic liveness check (test hook)
     let default_lncheck = match std::env::var("EVERYSTATE_LNCHECK_FIRST").ok().and_then(|v| v.parse::<usize>().ok()) {
@@ -647,11 +742,7 @@ pub fn parse_cli_args(argv: &[String], initial_props: &BTreeMap<String, String>)
     let mut checkpoint: Option<i32> = None;
     let mut metadir: Option<String> = None;
     let mut jvm_props = initial_props.clone();
-    let mut cdot: Option<bool> = match jvm_props.get("tlc2.tool.impl.Tool.cdot").map(|s| s.as_str()) {
-        Some("true") => Some(true),
-        Some("false") => Some(false),
-        _ => None,
-    };
+    let mut cdot: Option<bool> = jvm_props.get("tlc2.tool.impl.Tool.cdot").map(|s| s == "true");
     let mut warnings: Vec<String> = vec![];
 
     let mut i = 0;
@@ -743,6 +834,9 @@ pub fn parse_cli_args(argv: &[String], initial_props: &BTreeMap<String, String>)
                 }
             }
             "-simulate" | "-generate" | "-depth" | "-seed" | "-aril" => {
+                if a == "-simulate" {
+                    simulate = true;
+                }
                 if let Err(e) = sim.parse(argv, &mut i) {
                     return Err(CliExit::err(json_requested, &e, false));
                 }
@@ -926,11 +1020,7 @@ pub fn parse_cli_args(argv: &[String], initial_props: &BTreeMap<String, String>)
             _ if a.starts_with("-D") => {
                 let (k, v) = parse_jvm_prop(a).map_err(|m| CliExit::err(json_requested, &m, false))?;
                 if k == "tlc2.tool.impl.Tool.cdot" {
-                    if v == "true" {
-                        cdot = Some(true);
-                    } else if v == "false" {
-                        cdot = Some(false);
-                    }
+                    cdot = Some(v == "true");
                 }
                 jvm_props.insert(k, v);
             }
@@ -946,6 +1036,9 @@ pub fn parse_cli_args(argv: &[String], initial_props: &BTreeMap<String, String>)
             }
         }
         i += 1;
+    }
+    if dump.is_some() && simulate {
+        return Err(CliExit::err(json_requested, "Error: Error: -dump is not supported with -simulate.", false));
     }
     let Some(spec) = spec else {
         return Err(CliExit::err(json_requested, "Error: Missing input TLA+ module.", true));
@@ -975,15 +1068,41 @@ pub fn parse_cli_args(argv: &[String], initial_props: &BTreeMap<String, String>)
     })
 }
 
-/// Module sources: the spec's directory, then the library paths, then the bundled modules.
-pub fn file_resolver(host: HostRef, dirs: Vec<String>, parsed: Rc<RefCell<Vec<String>>>) -> SourceResolver {
+fn file_resolver_inner(
+    host: HostRef,
+    dirs: Vec<String>,
+    parsed: Rc<RefCell<Vec<String>>>,
+    read_err: Option<Rc<RefCell<Option<String>>>>,
+) -> SourceResolver {
     Box::new(move |name: &str| {
         for d in &dirs {
             let p = path_join(d, &format!("{}.tla", name));
             if host.exists(&p) {
-                if let Ok(bytes) = host.read_file(&p) {
-                    parsed.borrow_mut().push(p);
-                    return Some(String::from_utf8_lossy(&bytes).into_owned());
+                match host.read_file(&p) {
+                    Ok(bytes) => match String::from_utf8(bytes) {
+                        Ok(text) => {
+                            parsed.borrow_mut().push(p);
+                            return Some(text);
+                        }
+                        Err(e) => {
+                            if let Some(slot) = &read_err {
+                                let mut slot = slot.borrow_mut();
+                                if slot.is_none() {
+                                    *slot = Some(format!("Cannot read source file {}: invalid UTF-8 ({}).", p, e));
+                                }
+                            }
+                            return None;
+                        }
+                    },
+                    Err(e) => {
+                        if let Some(slot) = &read_err {
+                            let mut slot = slot.borrow_mut();
+                            if slot.is_none() {
+                                *slot = Some(format!("Cannot read source file {}: {}", p, e));
+                            }
+                        }
+                        return None;
+                    }
                 }
             }
         }
@@ -991,13 +1110,27 @@ pub fn file_resolver(host: HostRef, dirs: Vec<String>, parsed: Rc<RefCell<Vec<St
     })
 }
 
+/// Module sources: the spec's directory, then the library paths, then the bundled modules.
+pub fn file_resolver(host: HostRef, dirs: Vec<String>, parsed: Rc<RefCell<Vec<String>>>) -> SourceResolver {
+    file_resolver_inner(host, dirs, parsed, None)
+}
+
 pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 {
     run_cli_with_props(argv, host, library_paths, &BTreeMap::new())
+}
+
+enum SetupFailure {
+    ConfigFile(Box<Fail>),
+    ModuleLoad(Box<Fail>),
+    Model(Box<Fail>),
 }
 
 fn run_cli_with_props(argv: &[String], host: HostRef, library_paths: &[String], initial_props: &BTreeMap<String, String>) -> i32 {
     // `everystate conform ...`: trace conformance (a lone `conform` is still the spec conform.tla)
     if argv.len() > 1 && argv[0] == "conform" {
+        let initial_cdot = initial_props.get("tlc2.tool.impl.Tool.cdot").map(|v| v == "true").unwrap_or(false);
+        let _cdot_guard = CdotGuard::enter(initial_cdot);
+        let _props_guard = JvmPropsGuard::enter(initial_props.clone());
         return crate::conform::run_cli(&argv[1..], host, library_paths);
     }
     if argv.first().map(|a| a == "pcal").unwrap_or(false) {
@@ -1017,9 +1150,7 @@ fn run_cli_with_props(argv: &[String], host: HostRef, library_paths: &[String], 
             return ex.code;
         }
     };
-    if let Some(c) = opts.cdot {
-        crate::eval::CDOT.store(c, std::sync::atomic::Ordering::Relaxed);
-    }
+    let _cdot_guard = CdotGuard::enter(opts.cdot.unwrap_or(false));
     let _props_guard = JvmPropsGuard::enter(opts.jvm_props.clone());
     let _strict_guard = crate::modules::StrictSanyGuard::enter(opts.strict_sany);
     let _json_guard = crate::host::JsonModeGuard::enter(opts.json);
@@ -1046,9 +1177,10 @@ fn run_cli_with_props(argv: &[String], host: HostRef, library_paths: &[String], 
     let rep = Reporter { tool, host: host.clone(), init_label: RefCell::new(None) };
     let t0 = host.now_ms();
     let parsed: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(vec![]));
+    let resolve_err: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let mut libs = vec![dir.clone()];
     libs.extend(library_paths.iter().cloned());
-    let resolve = file_resolver(host.clone(), libs, parsed.clone());
+    let resolve = file_resolver_inner(host.clone(), libs, parsed.clone(), Some(resolve_err.clone()));
     // -workers N: the worker threads build their own copy of the model from what is read here
     // (simulation runs on one thread, whatever the number of workers asked for)
     let sim = sim.options(json, host.now_ms());
@@ -1116,28 +1248,44 @@ fn run_cli_with_props(argv: &[String], host: HostRef, library_paths: &[String], 
     }
     // In `-json` mode, route specification `Print`/`PrintT` output to stderr so stdout stays valid JSON.
     let model_host: HostRef = if json { Rc::new(StderrPrintHost(host.clone())) } else { host.clone() };
-    let setup: R<Model> = (|| {
+    let setup: Result<Model, SetupFailure> = (|| {
         if !host.exists(&cfg_path) {
-            return err("config", format!("TLC encountered the following error reading the configuration file {}:\nFile not found.", cfg_path));
+            return Err(SetupFailure::ConfigFile(Box::new(Fail::Tla(TlaError {
+                msg: format!("TLC encountered the following error reading the configuration file {}:\nFile not found.", cfg_path),
+                loc: None,
+                module: None,
+                kind: "config",
+            }))));
         }
         let bytes = match host.read_file(&cfg_path) {
             Ok(b) => b,
             Err(e) => {
-                return err("config", format!("TLC encountered the following error reading the configuration file {}:\n{}", cfg_path, e));
+                return Err(SetupFailure::ConfigFile(Box::new(Fail::Tla(TlaError {
+                    msg: format!("TLC encountered the following error reading the configuration file {}:\n{}", cfg_path, e),
+                    loc: None,
+                    module: None,
+                    kind: "config",
+                }))));
             }
         };
         let text = match String::from_utf8(bytes) {
             Ok(s) => s,
             Err(e) => {
-                return err("config", format!("TLC encountered the following error reading the configuration file {}:\nInvalid UTF-8 ({}).", cfg_path, e));
+                return Err(SetupFailure::ConfigFile(Box::new(Fail::Tla(TlaError {
+                    msg: format!("TLC encountered the following error reading the configuration file {}:\nInvalid UTF-8 ({}).", cfg_path, e),
+                    loc: None,
+                    module: None,
+                    kind: "config",
+                }))));
             }
         };
-        let cfg = parse_config(&text)?;
+        let cfg = parse_config(&text).map_err(SetupFailure::ConfigFile)?;
         *cfg_text.borrow_mut() = text;
         if !json && tool {
             rep.msg(2220, 0, "Starting SANY...");
         }
         let m = build_model(&root_name, resolve, &cfg, model_host);
+        let io_err = resolve_err.borrow_mut().take();
         if !json {
             // like SANY, say so when a PlusCal algorithm or its translation changed since it was translated
             let pcal = crate::pcal::trans::check_translations(&host, &parsed.borrow(), &root_name);
@@ -1146,11 +1294,21 @@ fn run_cli_with_props(argv: &[String], host: HostRef, library_paths: &[String], 
                 host.print(&pcal.after_file[i]);
             }
             // (SANY gets as far as the warnings only if every module could be read and parsed)
-            if !matches!(&m, Err(e) if matches!(&**e, Fail::Tla(t) if t.kind == "parse" || t.msg.starts_with("Cannot find source file"))) {
+            if io_err.is_none()
+                && !matches!(&m, Err(e) if matches!(&**e, Fail::Tla(t) if t.kind == "parse" || t.msg.starts_with("Cannot find source file")))
+            {
                 host.print(&pcal.warnings);
             }
         }
-        let m = m?;
+        if let Some(msg) = io_err {
+            return Err(SetupFailure::ModuleLoad(Box::new(Fail::Tla(TlaError {
+                msg,
+                loc: None,
+                module: None,
+                kind: "parse",
+            }))));
+        }
+        let m = m.map_err(SetupFailure::Model)?;
         if !json {
             for name in &m.loader.load_order {
                 rep.plain(&format!("Semantic processing of module {}", name));
@@ -1163,21 +1321,26 @@ fn run_cli_with_props(argv: &[String], host: HostRef, library_paths: &[String], 
     })();
     let model = match setup {
         Ok(m) => m,
-        Err(e) => {
+        Err(sf) => {
+            let (e, forced_code) = match sf {
+                SetupFailure::ConfigFile(e) => (e, Some(151)),
+                SetupFailure::ModuleLoad(e) => (e, Some(150)),
+                SetupFailure::Model(e) => (e, None),
+            };
             if json {
-                let (o, code) = setup_error_json(&e);
+                let (o, code) = setup_error_json_with_code(&e, forced_code);
                 host.print(&format!("{}\n", o));
                 return code;
             }
             return match &*e {
                 Fail::Tla(t) if t.kind == "config" => {
                     rep.msg(1000, 1, &t.msg);
-                    finish(setup_error_code(t.kind, &t.msg))
+                    finish(forced_code.unwrap_or_else(|| setup_error_code(t.kind, &t.msg)))
                 }
                 Fail::Tla(t) => {
                     rep.plain(&t.msg);
                     rep.msg(3002, 1, "Parsing or semantic analysis failed.");
-                    finish(150)
+                    finish(forced_code.unwrap_or(150))
                 }
                 _ => {
                     rep.msg(1000, 1, "internal error during setup");
@@ -1618,10 +1781,16 @@ fn xml_export(spec: &str, host: &HostRef, libs: &[String], library_paths: &[Stri
     let mut dirs = vec![dir];
     dirs.extend(libs.iter().cloned());
     dirs.extend(library_paths.iter().cloned());
-    let resolve = file_resolver(host.clone(), dirs, Rc::new(RefCell::new(vec![])));
+    let resolve_err: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let resolve = file_resolver_inner(host.clone(), dirs, Rc::new(RefCell::new(vec![])), Some(resolve_err.clone()));
     let mut loader = Loader::new(resolve, build_stdlib());
     loader.globals = global_defs();
-    match loader.load(name(&root_name), None) {
+    let loaded = loader.load(name(&root_name), None);
+    let loaded = match resolve_err.borrow_mut().take() {
+        Some(msg) => err("parse", msg),
+        None => loaded,
+    };
+    match loaded {
         Ok(root) => {
             let esc = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
             let mut uid = 1;
@@ -1679,7 +1848,7 @@ fn xml_export(spec: &str, host: &HostRef, libs: &[String], library_paths: &[Stri
 /// Emulates the `java` command line of the TLA+ tools, so that scripts which shell out to
 /// `java -cp tla2tools.jar tlc2.TLC ...` can run on fasttlc unchanged.
 pub fn run_java_shim(argv: &[String], host: HostRef) -> i32 {
-    TLC_2_19_NAMES.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _names_guard = Tlc219NamesGuard::enter(true);
     let mut libs: Vec<String> = vec![];
     let mut shim_props: BTreeMap<String, String> = BTreeMap::new();
     let mut i = 0;
@@ -1695,12 +1864,6 @@ pub fn run_java_shim(argv: &[String], host: HostRef) -> i32 {
             };
             if k == "TLA-Library" {
                 libs.extend(v.split([':', ';']).filter(|x| !x.is_empty()).map(|x| x.to_string()));
-            } else if k == "tlc2.tool.impl.Tool.cdot" {
-                if v == "true" {
-                    crate::eval::CDOT.store(true, std::sync::atomic::Ordering::Relaxed);
-                } else if v == "false" {
-                    crate::eval::CDOT.store(false, std::sync::atomic::Ordering::Relaxed);
-                }
             }
             shim_props.insert(k, v);
         } else if a == "-cp" || a == "-classpath" || a == "-jar" {
@@ -1800,8 +1963,11 @@ mod tests {
         for c in [2171, 3002] {
             assert_eq!(ec_exit_code(c), Some(150), "EC {c}");
         }
-        for c in [2118, 2222, 2245, 2256, 2272, 2281, 5001, 5007] {
+        for c in [2222, 2245, 2272, 2281, 5001, 5007] {
             assert_eq!(ec_exit_code(c), Some(151), "EC {c}");
+        }
+        for c in [2118, 2256] {
+            assert_eq!(ec_exit_code(c), Some(255), "EC {c}");
         }
         assert_eq!(ec_exit_code(9999), None);
     }

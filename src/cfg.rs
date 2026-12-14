@@ -64,8 +64,25 @@ struct CTok {
     line: u32,
 }
 
+fn normalize_line_endings(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn tokenize(src: &str) -> R<Vec<CTok>> {
-    let s: Vec<char> = src.chars().collect();
+    let normalized = normalize_line_endings(src);
+    let s: Vec<char> = normalized.chars().collect();
     let n = s.len();
     let at = |i: usize| -> char { if i < n { s[i] } else { '\0' } };
     let mut out = vec![];
@@ -362,6 +379,9 @@ pub fn parse_config(src: &str) -> R<Config> {
                         let value = p.parse_value()?;
                         cfg.constants.push(ConstDef { name, value: Some(value), subst: None, module, args });
                     } else if p.is_sym("<-") {
+                        if args.is_some() {
+                            return p.fail(format!("Expected '=' after parameterized constant {} but found '<-'", name));
+                        }
                         p.p += 1;
                         let module = p.module_opt()?;
                         if p.t().t == CT::Eof || p.is_sec() {
