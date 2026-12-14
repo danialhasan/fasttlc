@@ -1,13 +1,256 @@
 //! Native implementations of the TLA+ standard modules (port of stdlib.ts) and of the hot operators
 //! of the bundled community modules (subset of community.ts).
 use crate::ast::Param;
-use crate::eval::{Evaluator, RegKey};
+use crate::eval::{Evaluator, RegKey, StateRef};
 use crate::intern::*;
 use crate::modules::*;
 use crate::value::*;
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::{OnceLock, RwLock};
+
+// ---- configurable JVM `-D` system properties (`TLCGet("-D...")`) ----
+
+static JVM_PROPS: OnceLock<RwLock<BTreeMap<String, String>>> = OnceLock::new();
+
+fn jvm_props() -> &'static RwLock<BTreeMap<String, String>> {
+    JVM_PROPS.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+/// Replaces the configured `-D` JVM system properties (keys stored without leading `-D`).
+pub fn set_jvm_props(props: BTreeMap<String, String>) {
+    if let Ok(mut guard) = jvm_props().write() {
+        *guard = props;
+    }
+}
+
+/// Sets a single `-D` JVM system property (`key` may include or omit the leading `-D`).
+pub fn set_jvm_prop(key: &str, value: impl Into<String>) {
+    let k = key.strip_prefix("-D").unwrap_or(key);
+    if let Ok(mut guard) = jvm_props().write() {
+        guard.insert(k.to_string(), value.into());
+    }
+}
+
+/// Parses and stores a raw `-Dkey=value` or `-Dkey` CLI argument.
+/// Also syncs `tlc2.tool.impl.Tool.cdot=true` into `crate::eval::CDOT`.
+pub fn parse_jvm_prop_arg(arg: &str) -> bool {
+    let Some(rest) = arg.strip_prefix("-D") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let (k, v) = match rest.split_once('=') {
+        Some((k, v)) => (k, v),
+        None => (rest, ""),
+    };
+    if k == "tlc2.tool.impl.Tool.cdot" {
+        crate::eval::CDOT.store(v == "true", std::sync::atomic::Ordering::Relaxed);
+    }
+    set_jvm_prop(k, v);
+    true
+}
+
+/// Clears all configured `-D` JVM system properties.
+pub fn clear_jvm_props() {
+    if let Ok(mut guard) = jvm_props().write() {
+        guard.clear();
+    }
+}
+
+/// Reads a configured `-D` JVM system property (`key` may include or omit the leading `-D`).
+pub fn get_jvm_prop(key: &str) -> Option<String> {
+    let k = key.strip_prefix("-D").unwrap_or(key);
+    jvm_props().read().ok().and_then(|g| g.get(k).cloned())
+}
+
+// ---- TLCExt!CounterExample & TLCExt!Trace thread-local hooks ----
+
+thread_local! {
+    static ACTIVE_COUNTEREXAMPLE: RefCell<Option<Value>> = const { RefCell::new(None) };
+    static ACTIVE_TRACE_PREFIX: RefCell<Option<(StateRef, Vec<Value>)>> = const { RefCell::new(None) };
+}
+
+/// Returns the empty counterexample graph `[action |-> {}, state |-> {}]`.
+pub fn empty_counterexample() -> Value {
+    make_record(&[str_id("action"), str_id("state")], vec![Value::Set(empty_set()), Value::Set(empty_set())])
+}
+
+/// RAII guard that binds `TLCExt!CounterExample` for its lifetime and restores the previous value on drop.
+pub struct CounterExampleGuard(Option<Value>);
+
+/// Installs a counterexample value for `TLCExt!CounterExample` during postcondition evaluation.
+pub fn set_counterexample(ce: Option<Value>) -> CounterExampleGuard {
+    let prev = ACTIVE_COUNTEREXAMPLE.with(|cell| cell.borrow_mut().replace_with_opt(ce));
+    CounterExampleGuard(prev)
+}
+
+trait OptReplace<T> {
+    fn replace_with_opt(&mut self, val: Option<T>) -> Option<T>;
+}
+impl<T> OptReplace<T> for Option<T> {
+    fn replace_with_opt(&mut self, val: Option<T>) -> Option<T> {
+        std::mem::replace(self, val)
+    }
+}
+
+impl Drop for CounterExampleGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        ACTIVE_COUNTEREXAMPLE.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+fn current_counterexample() -> Value {
+    ACTIVE_COUNTEREXAMPLE.with(|cell| cell.borrow().clone()).unwrap_or_else(empty_counterexample)
+}
+
+/// Converts a complete state into a TLA+ record `[v1 |-> val1, ...]` matching `TLCExt!Trace` / `CounterExample`.
+pub fn state_to_record(var_names: &[Name], s: &StateRef) -> Value {
+    if var_names.is_empty() {
+        return empty_tuple();
+    }
+    let names: Vec<StrId> = var_names.iter().map(|n| str_id(&n.to_string())).collect();
+    let vals: Vec<Value> = (0..var_names.len()).map(|i| s.get(i)).collect();
+    make_record(&names, vals)
+}
+
+/// Publishes the predecessor trace ending at `expanding_state` for `TLCExt!Trace` reconstruction.
+pub fn set_trace_prefix(expanding_state: StateRef, prefix: Vec<Value>) {
+    ACTIVE_TRACE_PREFIX.with(|cell| {
+        *cell.borrow_mut() = Some((expanding_state, prefix));
+    });
+}
+
+/// Clears the active predecessor trace prefix for `TLCExt!Trace`.
+pub fn clear_trace_prefix() {
+    ACTIVE_TRACE_PREFIX.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+/// RAII guard that clears the active `TLCExt!Trace` prefix on drop.
+pub struct TracePrefixGuard(Option<(StateRef, Vec<Value>)>);
+impl TracePrefixGuard {
+    pub fn enter() -> Self {
+        let prev = ACTIVE_TRACE_PREFIX.with(|cell| cell.borrow_mut().take());
+        TracePrefixGuard(prev)
+    }
+}
+impl Drop for TracePrefixGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        ACTIVE_TRACE_PREFIX.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+fn same_state_vals(a: &StateRef, b: &StateRef, n: usize) -> bool {
+    (0..n).all(|i| !a.is_undef(i) && !b.is_undef(i) && matches!(val_eq(&a.get(i), &b.get(i)), Ok(true)))
+}
+
+fn eval_trace(ev: &Evaluator) -> R<Value> {
+    let n = ev.nvars.get();
+    let level = ev.stats.level.get();
+    let prime = ev.prime_depth.get() > 0;
+    let cur = ev.cur.borrow().clone();
+    if n > 0 && !cur.all_defined(n) {
+        return fail("Trace is not available in this context.".into());
+    }
+    if !ev.stats.active.get() || level <= 0 {
+        return fail("Trace is not available in this context.".into());
+    }
+    let var_names = ev.var_names.borrow();
+    if prime {
+        let nxt_opt = ev.nxt.borrow().clone();
+        let Some(nxt) = nxt_opt else {
+            return fail("Trace is not available in this context.".into());
+        };
+        if n > 0 && !nxt.all_defined(n) {
+            return fail("Trace is not available in this context.".into());
+        }
+        let nxt_rec = state_to_record(&var_names, &nxt);
+        let base = if level <= 1 {
+            vec![state_to_record(&var_names, &cur)]
+        } else {
+            match ACTIVE_TRACE_PREFIX.with(|cell| cell.borrow().clone()) {
+                Some((_, prefix)) if prefix.len() as i64 == level => prefix,
+                _ => return fail("Trace is not available in this context.".into()),
+            }
+        };
+        let mut tr = base;
+        tr.push(nxt_rec);
+        return Ok(tuple_of(tr));
+    }
+    if level <= 1 {
+        let cur_rec = state_to_record(&var_names, &cur);
+        return Ok(tuple_of(vec![cur_rec]));
+    }
+    let active = ACTIVE_TRACE_PREFIX.with(|cell| cell.borrow().clone());
+    match active {
+        Some((expanding, mut prefix)) => {
+            let plen = prefix.len() as i64;
+            if level == plen && same_state_vals(&expanding, &cur, n) {
+                Ok(tuple_of(prefix))
+            } else if level == plen + 1 {
+                prefix.push(state_to_record(&var_names, &cur));
+                Ok(tuple_of(prefix))
+            } else {
+                fail("Trace is not available in this context.".into())
+            }
+        }
+        None => fail("Trace is not available in this context.".into()),
+    }
+}
+
+/// Panic-safe merge sort using a fallible boolean "comes before" predicate `lt(a, b)`.
+/// Never panics even when `lt` is non-transitive, reflexive (`<=`), or inconsistent.
+fn panic_safe_sort<T: Clone>(items: &mut [T], lt: &mut impl FnMut(&T, &T) -> R<bool>) -> R<()> {
+    let n = items.len();
+    if n <= 1 {
+        return Ok(());
+    }
+    let mut scratch = items.to_vec();
+    fn merge_sort<T: Clone>(src: &mut [T], dst: &mut [T], lt: &mut impl FnMut(&T, &T) -> R<bool>) -> R<()> {
+        let n = src.len();
+        if n <= 1 {
+            return Ok(());
+        }
+        let mid = n / 2;
+        merge_sort(&mut dst[..mid], &mut src[..mid], lt)?;
+        merge_sort(&mut dst[mid..], &mut src[mid..], lt)?;
+        let (left, right) = src.split_at(mid);
+        let (mut i, mut j, mut k) = (0, 0, 0);
+        while i < left.len() && j < right.len() {
+            if lt(&right[j], &left[i])? {
+                dst[k] = right[j].clone();
+                j += 1;
+            } else {
+                dst[k] = left[i].clone();
+                i += 1;
+            }
+            k += 1;
+        }
+        while i < left.len() {
+            dst[k] = left[i].clone();
+            i += 1;
+            k += 1;
+        }
+        while j < right.len() {
+            dst[k] = right[j].clone();
+            j += 1;
+            k += 1;
+        }
+        Ok(())
+    }
+    merge_sort(&mut scratch, items, lt)
+}
 
 const ORD: [&str; 5] = ["first", "second", "third", "fourth", "fifth"];
 fn fail<T>(msg: String) -> R<T> {
@@ -125,7 +368,7 @@ pub fn global_defs() -> OrdMap {
 }
 
 fn print(s: &str) {
-    crate::eval::ev().host.borrow().print(&format!("{}\n", s));
+    crate::eval::ev().host.borrow().print_spec(&format!("{}\n", s));
 }
 /// Interns record field names in the order V8's insertion sort first compares them inside makeRecord
 /// (second name, first name, then the rest), so that fresh names get the same relative string order.
@@ -142,11 +385,26 @@ fn bag_pairs<'a>(b: &'a Value, op: &str) -> R<(std::borrow::Cow<'a, [Value]>, &'
     }
     Ok((domain_elems(b)?, fcn_values(b)?))
 }
-fn bag_n(v: &Value) -> i64 {
+fn bag_pos_int(v: &Value, op: &str, bag: &Value) -> R<i64> {
     match v {
-        Value::Int(i) => *i,
-        _ => 0,
+        Value::Int(i) if *i > 0 => Ok(*i),
+        _ => fail(format!("Applying {} to the following value, which is not a bag:\n{}", op, fmt(bag))),
     }
+}
+fn bag_int(v: &Value, op: &str, bag: &Value) -> R<i64> {
+    match v {
+        Value::Int(i) => Ok(*i),
+        _ => fail(format!("Applying {} to the following value, which is not a bag:\n{}", op, fmt(bag))),
+    }
+}
+fn require_bag<'a>(b: &'a Value, op: &str) -> R<(std::borrow::Cow<'a, [Value]>, &'a [Value])> {
+    let (d, v) = bag_pairs(b, op)?;
+    for x in v {
+        if !matches!(x, Value::Int(i) if *i > 0) {
+            return fail(format!("Applying {} to the following value, which is not a bag:\n{}", op, fmt(b)));
+        }
+    }
+    Ok((d, v))
 }
 fn possible_counts(ev: &Evaluator) -> Value {
     worker_impure("the _POSSIBLE counters");
@@ -156,6 +414,13 @@ fn bag_add(x: i64, y: i64) -> R<i64> {
     let r = x + y;
     if r > 2147483647 || r < -2147483648 {
         return fail(format!("Overflow when computing {}+{}", x, y));
+    }
+    Ok(r)
+}
+fn bag_sub(x: i64, y: i64) -> R<i64> {
+    let r = x - y;
+    if !(-2147483648..=2147483647).contains(&r) {
+        return fail(format!("Overflow when computing {}-{}", x, y));
     }
     Ok(r)
 }
@@ -277,13 +542,23 @@ fn too_many_picks(picks: i64, n: i64, op: &str) -> R<()> {
     }
     Ok(())
 }
-/// `a (+) b` (plus) or `a (-) b` by one merge of the two sorted domains. None when a comparison or an
-/// addition fails: the caller then takes the general path, which reports the error as it always did.
+/// `a (+) b` (plus) or `a (-) b` by one merge of the two sorted domains. None when a comparison,
+/// non-positive multiplicity, or addition fails: the caller then takes the general path, which reports
+/// the error as it always did.
 fn bag_merge(d0: &[Value], v0: &[Value], d1: &[Value], v1: &[Value], plus: bool) -> Option<Value> {
+    let pos_int = |v: &Value| -> Option<i64> {
+        match v {
+            Value::Int(n) if *n > 0 => Some(*n),
+            _ => None,
+        }
+    };
+    if !v0.iter().all(|v| pos_int(v).is_some()) || !v1.iter().all(|v| pos_int(v).is_some()) {
+        return None;
+    }
     let mut dom: Vec<Value> = Vec::with_capacity(d0.len() + if plus { d1.len() } else { 0 });
     let mut vals: Vec<Value> = Vec::with_capacity(dom.capacity());
     let (mut i, mut j) = (0, 0);
-    if (d1.len() <= 2 || d1.len() * 4 <= d0.len()) && !d0.is_empty() && v0.iter().all(|v| matches!(v, Value::Int(n) if *n > 0)) {
+    if (d1.len() <= 2 || d1.len() * 4 <= d0.len()) && !d0.is_empty() {
         // A few elements against a proper bag (the usual `net (+) one` / `net (-) one`): find each by
         // binary search and copy the stretches between them as they are.
         for j in 0..d1.len() {
@@ -308,13 +583,14 @@ fn bag_merge(d0: &[Value], v0: &[Value], d1: &[Value], v1: &[Value], plus: bool)
             dom.extend_from_slice(&d0[i..lo]);
             vals.extend_from_slice(&v0[i..lo]);
             i = lo;
-            let n1 = bag_n(&v1[j]);
+            let n1 = pos_int(&v1[j])?;
             let n = if found {
                 i += 1;
+                let n0 = pos_int(&v0[lo])?;
                 if plus {
-                    bag_add(bag_n(&v0[lo]), n1).ok()?
+                    bag_add(n0, n1).ok()?
                 } else {
-                    bag_n(&v0[lo]) - n1
+                    bag_sub(n0, n1).ok()?
                 }
             } else if plus {
                 n1
@@ -346,17 +622,18 @@ fn bag_merge(d0: &[Value], v0: &[Value], d1: &[Value], v1: &[Value], plus: bool)
         };
         match c {
             Ordering::Less => {
-                put(&d0[i], bag_n(&v0[i]), Some(&v0[i]));
+                put(&d0[i], pos_int(&v0[i])?, Some(&v0[i]));
                 i += 1;
             }
             Ordering::Greater => {
                 if plus {
-                    put(&d1[j], bag_n(&v1[j]), Some(&v1[j]));
+                    put(&d1[j], pos_int(&v1[j])?, Some(&v1[j]));
                 }
                 j += 1;
             }
             Ordering::Equal => {
-                let n = if plus { bag_add(bag_n(&v0[i]), bag_n(&v1[j])).ok()? } else { bag_n(&v0[i]) - bag_n(&v1[j]) };
+                let (n0, n1) = (pos_int(&v0[i])?, pos_int(&v1[j])?);
+                let n = if plus { bag_add(n0, n1).ok()? } else { bag_sub(n0, n1).ok()? };
                 put(&d0[i], n, None);
                 i += 1;
                 j += 1;
@@ -364,11 +641,11 @@ fn bag_merge(d0: &[Value], v0: &[Value], d1: &[Value], v1: &[Value], plus: bool)
         }
     }
     while i < d0.len() {
-        put(&d0[i], bag_n(&v0[i]), Some(&v0[i]));
+        put(&d0[i], pos_int(&v0[i])?, Some(&v0[i]));
         i += 1;
     }
     while plus && j < d1.len() {
-        put(&d1[j], bag_n(&v1[j]), Some(&v1[j]));
+        put(&d1[j], pos_int(&v1[j])?, Some(&v1[j]));
         j += 1;
     }
     Some(make_fcn_owned(dom, vals))
@@ -416,7 +693,11 @@ pub(crate) fn bag_one(b: &Value, e: &Value, plus: bool) -> Option<Value> {
         vals.extend_from_slice(&v0[lo..]);
         return Some(make_fcn_owned(dom, vals));
     }
-    let n = if plus { bag_add(bag_n(&v0[lo]), 1).ok()? } else { bag_n(&v0[lo]) - 1 };
+    let cur = match v0[lo] {
+        Value::Int(k) => k,
+        _ => return None,
+    };
+    let n = if plus { bag_add(cur, 1).ok()? } else { cur - 1 };
     if n > 0 {
         if let Value::Fcn(f) = b {
             // the same elements with another count: the domain is shared
@@ -441,7 +722,10 @@ fn mk_bag(m: Vec<(Value, i64)>) -> R<Value> {
 }
 
 fn reg_key(v: &Value, op: &str) -> R<RegKey> {
-    Ok(RegKey::Int(int(v, op, 0)?))
+    match v {
+        Value::Int(i) if *i >= 0 => Ok(RegKey::Int(*i)),
+        _ => fail(format!("The first argument of {} should be a nonnegative integer, but instead it is:\n{}", op, fmt(v))),
+    }
 }
 
 pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
@@ -470,6 +754,21 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         if e < 0 {
             return fail(format!("The second argument of ^ should be a natural number, but instead it is:\n{}", e));
         }
+        if b == 0 && e == 0 {
+            return fail("0^0 is undefined.".into());
+        }
+        if e == 0 {
+            return Ok(Value::Int(1));
+        }
+        if b == 0 {
+            return Ok(Value::Int(0));
+        }
+        if b == 1 {
+            return Ok(Value::Int(1));
+        }
+        if b == -1 {
+            return Ok(Value::Int(if e % 2 == 0 { 1 } else { -1 }));
+        }
         let r = b.checked_pow(e.min(u32::MAX as i64) as u32).unwrap_or(i64::MAX);
         check_int(r, || format!("{}^{}", b, e))
     });
@@ -483,8 +782,17 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         if y == 0 {
             return fail("The second argument of \\div is 0.".into());
         }
-        let q = x / y;
-        Ok(Value::Int(if x % y != 0 && ((x < 0) != (y < 0)) { q - 1 } else { q }))
+        let q = match x.checked_div(y) {
+            Some(q) => {
+                let rem = x % y;
+                if rem != 0 && ((x < 0) != (y < 0)) { q.checked_sub(1) } else { Some(q) }
+            }
+            None => None,
+        };
+        match q {
+            Some(v) => check_int(v, || format!("{} \\div {}", x, y)),
+            None => fail(format!("Overflow when computing {} \\div {}", x, y)),
+        }
     });
     m.op("%", 2, |_, a| {
         let (x, y) = (int(&a[0], "%", 0)?, int(&a[1], "%", 1)?);
@@ -492,7 +800,8 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
             return fail(format!("The second argument of % should be a positive number, but instead it is:\n{}", y));
         }
         let r = x % y;
-        Ok(Value::Int(if r < 0 { r + y } else { r }))
+        let res = if r < 0 { r + y } else { r };
+        check_int(res, || format!("{} % {}", x, y))
     });
     m.val("Nat", inf(Inf::Nat));
     let naturals = m.done();
@@ -509,10 +818,14 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         if y == 0 {
             return fail("The second argument of / is 0.".into());
         }
-        if x % y != 0 {
+        let (q, rem) = match (x.checked_div(y), x.checked_rem(y)) {
+            (Some(q), Some(r)) => (q, r),
+            _ => return fail(format!("Overflow when computing {}/{}", x, y)),
+        };
+        if rem != 0 {
             return fail("TLC cannot handle real numbers that are not integers.".into());
         }
-        Ok(Value::Int(x / y))
+        check_int(q, || format!("{}/{}", x, y))
     });
     m.op("Infinity", 0, |_, _| fail("TLC cannot evaluate Infinity.".into()));
     let reals = m.done();
@@ -563,23 +876,44 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     m.op("SubSeq", 3, |_, a| {
         if let Value::Str(s) = &a[0] {
             let (m, n) = (int(&a[1], "SubSeq", 1)?, int(&a[2], "SubSeq", 2)?);
-            let st = string(*s);
-            let chars: Vec<char> = st.chars().collect();
-            let lo = (m - 1).clamp(0, chars.len() as i64) as usize;
-            let hi = n.clamp(0, chars.len() as i64) as usize;
-            let out: String = if lo < hi { chars[lo..hi].iter().collect() } else { String::new() };
-            return Ok(mk_str(&out));
+            if m > n {
+                return Ok(mk_str(""));
+            }
+            let units: Vec<u16> = string(*s).encode_utf16().collect();
+            let len = units.len() as i64;
+            if m < 1 || m > len {
+                return fail(format!(
+                    "The second argument of SubSeq must be in the domain of its first argument:\n{}\n, but instead it is\n{}",
+                    fmt(&a[0]),
+                    m
+                ));
+            }
+            if n < 1 || n > len {
+                return fail(format!(
+                    "The third argument of SubSeq must be in the domain of its first argument:\n{}\n, but instead it is\n{}",
+                    fmt(&a[0]),
+                    n
+                ));
+            }
+            return Ok(mk_str(&String::from_utf16_lossy(&units[(m - 1) as usize..n as usize])));
         }
         let (s, m, n) = (seq(&a[0], "SubSeq", 0)?, int(&a[1], "SubSeq", 1)?, int(&a[2], "SubSeq", 2)?);
         if m > n {
             return Ok(empty_tuple());
         }
-        if m < 1 || n > s.len() as i64 {
+        let len = s.len() as i64;
+        if m < 1 || m > len {
             return fail(format!(
-                "The {} argument of SubSeq must be in the domain of its first argument:\n{}\n, but instead it is\n{}",
-                if m < 1 { "second" } else { "third" },
+                "The second argument of SubSeq must be in the domain of its first argument:\n{}\n, but instead it is\n{}",
                 fmt(&a[0]),
-                if m < 1 { m } else { n }
+                m
+            ));
+        }
+        if n < 1 || n > len {
+            return fail(format!(
+                "The third argument of SubSeq must be in the domain of its first argument:\n{}\n, but instead it is\n{}",
+                fmt(&a[0]),
+                n
             ));
         }
         Ok(Value::Tuple(TupleV::rc(s[(m - 1) as usize..n as usize].to_vec())))
@@ -653,11 +987,26 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
                     None => fail(format!("TLCGet({}) was undefined.", key)),
                 };
             }
+            if let Some(prop_name) = key.strip_prefix("-D") {
+                if let Some(v) = ev.registers.borrow().get(&RegKey::Str(*k)) {
+                    return Ok(v.clone());
+                }
+                if let Some(v) = get_jvm_prop(prop_name) {
+                    return Ok(mk_str(&v));
+                }
+                if prop_name == "tlc2.tool.impl.Tool.cdot" && crate::eval::cdot_enabled() {
+                    return Ok(mk_str("true"));
+                }
+                // Java TLC: System.getProperty(key.substring(2), key) returns the key itself ("-D...") when unset.
+                return Ok(mk_str(&key));
+            }
             if &*key == "all" || &*key == "all:named" {
                 let mut pairs = vec![];
                 for (k, v) in ev.registers.borrow().iter() {
                     match k {
-                        RegKey::Str(s) if &*key == "all:named" => pairs.push((Value::Str(*s), Value::Tuple(TupleV::rc(vec![v.clone()])))),
+                        RegKey::Str(s) if &*key == "all:named" && str_of(*s).starts_with("s:") => {
+                            pairs.push((Value::Str(*s), Value::Tuple(TupleV::rc(vec![v.clone()]))));
+                        }
                         RegKey::Int(i) if &*key == "all" => pairs.push((Value::Int(*i), Value::Tuple(TupleV::rc(vec![v.clone()])))),
                         _ => {}
                     }
@@ -683,10 +1032,31 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
             let key = string(*k);
             if key.starts_with("s:") {
                 ev.registers.borrow_mut().insert(RegKey::Str(*k), a[1].clone());
-            } else if &*key == "exit" && matches!(a[1], Value::Bool(true)) && ev.stats.active.get() {
-                ev.stats.stop_requested.set(true);
+                return Ok(Value::Bool(true));
             }
-            return Ok(Value::Bool(true));
+            if &*key == "exit" {
+                if matches!(a[1], Value::Bool(true)) && ev.stats.active.get() {
+                    ev.stats.stop_requested.set(true);
+                }
+                return Ok(Value::Bool(true));
+            }
+            if &*key == "pause" {
+                return Ok(Value::Bool(true));
+            }
+            if let Some(prop_name) = key.strip_prefix("-D") {
+                if !prop_name.is_empty() {
+                    let s = fmt_checked(&a[1])?;
+                    if prop_name == "tlc2.tool.impl.Tool.cdot" {
+                        crate::eval::CDOT.store(s == "true" || s == "\"true\"", std::sync::atomic::Ordering::Relaxed);
+                    }
+                    ev.registers.borrow_mut().insert(RegKey::Str(*k), mk_str(&s));
+                    return Ok(Value::Bool(true));
+                }
+            }
+            return fail(format!(
+                "The first argument of TLCSet should be a nonnegative integer, but instead it is:\n{}",
+                fmt(&a[0])
+            ));
         }
         ev.registers.borrow_mut().insert(reg_key(&a[0], "TLCSet")?, a[1].clone());
         Ok(Value::Bool(true))
@@ -742,15 +1112,19 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     });
     m.op_ops("SortSeq", 2, 0b10, |ev, a| {
         let mut s = seq(&a[0], "SortSeq", 0)?.to_vec();
-        try_sort_by(&mut s, |x, y| {
-            if matches!(ev.apply_op(&a[1], &[x.clone(), y.clone()])?, Value::Bool(true)) {
-                return Ok(Ordering::Less);
+        if !matches!(&a[1], Value::DefRef(_) | Value::Closure(_)) {
+            return arg_err(1, "SortSeq", "operator", &a[1]);
+        }
+        let mut cmp = |x: &Value, y: &Value| -> R<bool> {
+            match ev.apply_op(&a[1], &[x.clone(), y.clone()])? {
+                Value::Bool(b) => Ok(b),
+                other => fail(format!(
+                    "The second argument of SortSeq should be a boolean function, but instead it is:\n{}",
+                    fmt(&other)
+                )),
             }
-            if matches!(ev.apply_op(&a[1], &[y.clone(), x.clone()])?, Value::Bool(true)) {
-                return Ok(Ordering::Greater);
-            }
-            Ok(Ordering::Equal)
-        })?;
+        };
+        panic_safe_sort(&mut s, &mut cmp)?;
         Ok(Value::Tuple(TupleV::rc(s)))
     });
     m.op("RandomElement", 1, |ev, a| {
@@ -842,11 +1216,13 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     });
     m.op("Trace", 0, |ev, _| {
         ev.st_touch.set(ev.st_touch.get() + 1);
-        fail("Trace is not available in this context.".into())
+        worker_impure("Trace");
+        eval_trace(ev)
     });
-    // Without a violation the counterexample is the empty graph, as in TLC. (After a violation a
-    // postcondition is not evaluated yet, so no other value is ever asked for.)
-    m.op("CounterExample", 0, |_, _| Ok(make_record(&[str_id("action"), str_id("state")], vec![Value::Set(empty_set()), Value::Set(empty_set())])));
+    m.op("CounterExample", 0, |ev, _| {
+        ev.st_touch.set(ev.st_touch.get() + 1);
+        Ok(current_counterexample())
+    });
     // the states of a counterexample, a set of <<position, state>>, as the function position -> state
     m.op("ToTrace", 1, |ev, a| {
         let bad = || fail(format!("The argument of ToTrace should be a counterexample, but instead it is:\n{}", fmt(&a[0])));
@@ -876,18 +1252,28 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         let e = set(&a[0], "SetToBag", 0)?.elems()?;
         Ok(make_fcn(e, e.iter().map(|_| Value::Int(1)).collect()))
     });
-    m.op("BagIn", 2, |_, a| Ok(Value::Bool(bsearch(&bag_pairs(&a[1], "BagIn")?.0, &a[0])?.is_some())));
+    m.op("BagIn", 2, |_, a| {
+        let (d, v) = bag_pairs(&a[1], "BagIn")?;
+        match bsearch(&d, &a[0])? {
+            Some(k) => Ok(Value::Bool(bag_int(&v[k], "BagIn", &a[1])? > 0)),
+            None => Ok(Value::Bool(false)),
+        }
+    });
     m.val("EmptyBag", empty_tuple());
     m.op("\\oplus", 2, |_, a| {
-        let ((d0, v0), (d1, v1)) = (bag_pairs(&a[0], "(+)")?, bag_pairs(&a[1], "(+)")?);
+        let ((d0, v0), (d1, v1)) = (require_bag(&a[0], "(+)")?, require_bag(&a[1], "(+)")?);
         if let Some(v) = bag_merge(&d0, v0, &d1, v1, true) {
             return Ok(v);
         }
-        let mut out: Vec<(Value, i64)> = d0.iter().zip(v0.iter()).map(|(d, v)| (d.clone(), bag_n(v))).collect();
+        let mut out: Vec<(Value, i64)> = Vec::with_capacity(d0.len() + d1.len());
+        for (d, v) in d0.iter().zip(v0.iter()) {
+            out.push((d.clone(), bag_pos_int(v, "(+)", &a[0])?));
+        }
         for i in 0..d1.len() {
+            let n1 = bag_pos_int(&v1[i], "(+)", &a[1])?;
             match bsearch(&d0, &d1[i])? {
-                Some(k) => out[k].1 = bag_add(out[k].1, bag_n(&v1[i]))?,
-                None => out.push((d1[i].clone(), bag_n(&v1[i]))),
+                Some(k) => out[k].1 = bag_add(out[k].1, n1)?,
+                None => out.push((d1[i].clone(), n1)),
             }
         }
         mk_bag(out)
@@ -897,11 +1283,18 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         if let Some(v) = bag_merge(&d0, v0, &d1, v1, false) {
             return Ok(v);
         }
+        for x in v0 {
+            bag_int(x, "(-)", &a[0])?;
+        }
+        for x in v1 {
+            bag_int(x, "(-)", &a[1])?;
+        }
         let mut out = vec![];
         for i in 0..d0.len() {
+            let n0 = bag_int(&v0[i], "(-)", &a[0])?;
             let n = match bsearch(&d1, &d0[i])? {
-                Some(k) => bag_n(&v0[i]) - bag_n(&v1[k]),
-                None => bag_n(&v0[i]),
+                Some(k) => bag_sub(n0, bag_int(&v1[k], "(-)", &a[1])?)?,
+                None => n0,
             };
             out.push((d0[i].clone(), n));
         }
@@ -910,15 +1303,16 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     m.op("BagUnion", 1, |_, a| {
         let mut out: Vec<(Value, i64)> = vec![];
         for b in set(&a[0], "BagUnion", 0)?.elems()? {
-            let (d, v) = bag_pairs(b, "BagUnion")?;
+            let (d, v) = require_bag(b, "BagUnion")?;
             'next: for i in 0..d.len() {
+                let cnt = bag_pos_int(&v[i], "BagUnion", b)?;
                 for p in out.iter_mut() {
                     if val_eq(&p.0, &d[i])? {
-                        p.1 = bag_add(p.1, bag_n(&v[i]))?;
+                        p.1 = bag_add(p.1, cnt)?;
                         continue 'next;
                     }
                 }
-                out.push((d[i].clone(), bag_n(&v[i])));
+                out.push((d[i].clone(), cnt));
             }
         }
         mk_bag(out)
@@ -926,58 +1320,61 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     m.op("\\sqsubseteq", 2, |_, a| {
         let ((d0, v0), (d1, v1)) = (bag_pairs(&a[0], "\\sqsubseteq")?, bag_pairs(&a[1], "\\sqsubseteq")?);
         for i in 0..d0.len() {
+            let n0 = bag_int(&v0[i], "\\sqsubseteq", &a[0])?;
             match bsearch(&d1, &d0[i])? {
-                Some(k) if bag_n(&v0[i]) <= bag_n(&v1[k]) => {}
+                Some(k) if n0 <= bag_int(&v1[k], "\\sqsubseteq", &a[1])? => {}
                 _ => return Ok(Value::Bool(false)),
             }
         }
         Ok(Value::Bool(true))
     });
     m.op("SubBag", 1, |_, a| {
-        let (d, v) = bag_pairs(&a[0], "SubBag")?;
+        let (d, v) = require_bag(&a[0], "SubBag")?;
         let mut out: Vec<Value> = vec![];
         let mut cur: Vec<(Value, i64)> = vec![];
-        fn rec(d: &[Value], v: &[Value], i: usize, cur: &mut Vec<(Value, i64)>, out: &mut Vec<Value>) -> R<()> {
+        fn rec(d: &[Value], v: &[Value], bag: &Value, i: usize, cur: &mut Vec<(Value, i64)>, out: &mut Vec<Value>) -> R<()> {
             if i == d.len() {
                 out.push(mk_bag(cur.clone())?);
                 return Ok(());
             }
-            for c in 0..=bag_n(&v[i]) {
+            let max_c = bag_pos_int(&v[i], "SubBag", bag)?;
+            for c in 0..=max_c {
                 cur.push((d[i].clone(), c));
-                rec(d, v, i + 1, cur, out)?;
+                rec(d, v, bag, i + 1, cur, out)?;
                 cur.pop();
             }
             Ok(())
         }
-        rec(&d, v, 0, &mut cur, &mut out)?;
+        rec(&d, v, &a[0], 0, &mut cur, &mut out)?;
         mk_set(out)
     });
     m.op_ops("BagOfAll", 2, 0b01, |ev, a| {
-        let (d, v) = bag_pairs(&a[1], "BagOfAll")?;
+        let (d, v) = require_bag(&a[1], "BagOfAll")?;
         let mut out: Vec<(Value, i64)> = vec![];
         'next: for i in 0..d.len() {
+            let cnt = bag_pos_int(&v[i], "BagOfAll", &a[1])?;
             let x = ev.apply_op(&a[0], std::slice::from_ref(&d[i]))?;
             for p in out.iter_mut() {
                 if val_eq(&p.0, &x)? {
-                    p.1 += bag_n(&v[i]);
+                    p.1 = bag_add(p.1, cnt)?;
                     continue 'next;
                 }
             }
-            out.push((x, bag_n(&v[i])));
+            out.push((x, cnt));
         }
         mk_bag(out)
     });
     m.op("BagCardinality", 1, |_, a| {
         let mut x = 0;
-        for y in bag_pairs(&a[0], "BagCardinality")?.1 {
-            x = bag_add(x, bag_n(y))?;
+        for y in require_bag(&a[0], "BagCardinality")?.1 {
+            x = bag_add(x, bag_pos_int(y, "BagCardinality", &a[0])?)?;
         }
         Ok(Value::Int(x))
     });
     m.op("CopiesIn", 2, |_, a| {
         let (d, v) = bag_pairs(&a[1], "CopiesIn")?;
         Ok(match bsearch(&d, &a[0])? {
-            Some(k) => v[k].clone(),
+            Some(k) => Value::Int(bag_int(&v[k], "CopiesIn", &a[1])?),
             None => Value::Int(0),
         })
     });
@@ -1046,7 +1443,11 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
             if matches!((&p.0, &a[1]), (Value::Str(x), Value::Str(y)) if x == y) {
                 found = true;
                 if hit_now {
-                    p.1 = Value::Int(bag_n(&p.1) + 1);
+                    let cur = match &p.1 {
+                        Value::Int(n) => *n,
+                        _ => 0,
+                    };
+                    p.1 = Value::Int(cur + 1);
                 }
             }
         }
@@ -1134,8 +1535,14 @@ fn tlc_get(ev: &Evaluator, k: &str) -> Option<Value> {
             }
         }
         _ => {
-            if k.starts_with("-D") {
-                mk_str(if k.ends_with(".cdot") && crate::eval::cdot_enabled() { "true" } else { "false" })
+            if let Some(prop_name) = k.strip_prefix("-D") {
+                if let Some(v) = get_jvm_prop(prop_name) {
+                    mk_str(&v)
+                } else if prop_name == "tlc2.tool.impl.Tool.cdot" && crate::eval::cdot_enabled() {
+                    mk_str("true")
+                } else {
+                    mk_str(k)
+                }
             } else {
                 return None;
             }
@@ -1175,29 +1582,30 @@ fn read_text(path: &str) -> R<String> {
 }
 
 /// JSON -> TLA+ values, like the community module's Java override (arrays are sequences, objects records).
-struct JsonReader {
-    s: Vec<char>,
+struct JsonReader<'a> {
+    b: &'a [u8],
     i: usize,
 }
-impl JsonReader {
-    fn new(s: &str) -> JsonReader {
-        JsonReader { s: s.chars().collect(), i: 0 }
+impl<'a> JsonReader<'a> {
+    fn new(s: &'a str) -> JsonReader<'a> {
+        let s = s.strip_prefix('\u{feff}').unwrap_or(s);
+        JsonReader { b: s.as_bytes(), i: 0 }
     }
     fn err<T>(&self, msg: &str) -> R<T> {
         fail(format!("Malformed JSON: {} at offset {}", msg, self.i))
     }
-    fn at(&self) -> Option<char> {
-        self.s.get(self.i).copied()
+    fn at(&self) -> Option<u8> {
+        self.b.get(self.i).copied()
     }
     fn ws(&mut self) {
-        while matches!(self.at(), Some(' ' | '\t' | '\n' | '\r' | '\u{feff}')) {
+        while matches!(self.at(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             self.i += 1;
         }
     }
     fn document(&mut self) -> R<Value> {
         let v = self.value()?;
         self.ws();
-        if self.i < self.s.len() {
+        if self.i < self.b.len() {
             return self.err("unexpected trailing characters");
         }
         Ok(v)
@@ -1208,11 +1616,11 @@ impl JsonReader {
             Some(c) => c,
             None => return self.err("unexpected end of input"),
         };
-        if c == '[' {
+        if c == b'[' {
             self.i += 1;
             let mut out = vec![];
             self.ws();
-            if self.at() == Some(']') {
+            if self.at() == Some(b']') {
                 self.i += 1;
                 return Ok(empty_tuple());
             }
@@ -1221,33 +1629,33 @@ impl JsonReader {
                 self.ws();
                 let d = self.at();
                 self.i += 1;
-                if d == Some(']') {
+                if d == Some(b']') {
                     return Ok(Value::Tuple(TupleV::rc(out)));
                 }
-                if d != Some(',') {
+                if d != Some(b',') {
                     return self.err("expected ',' or ']'");
                 }
             }
         }
-        if c == '{' {
+        if c == b'{' {
             self.i += 1;
             let mut names: Vec<StrId> = vec![];
             let mut vals: Vec<Value> = vec![];
             self.ws();
-            if self.at() == Some('}') {
+            if self.at() == Some(b'}') {
                 self.i += 1;
                 return Ok(empty_tuple());
             }
             loop {
                 self.ws();
-                if self.at() != Some('"') {
+                if self.at() != Some(b'"') {
                     return self.err("expected a member name");
                 }
                 let nm = self.string()?;
                 self.ws();
                 let d = self.at();
                 self.i += 1;
-                if d != Some(':') {
+                if d != Some(b':') {
                     return self.err("expected ':'");
                 }
                 let id = str_id(&nm);
@@ -1262,110 +1670,43 @@ impl JsonReader {
                 self.ws();
                 let d = self.at();
                 self.i += 1;
-                if d == Some('}') {
+                if d == Some(b'}') {
                     return Ok(make_record(&names, vals));
                 }
-                if d != Some(',') {
+                if d != Some(b',') {
                     return self.err("expected ',' or '}'");
                 }
             }
         }
-        if c == '"' {
+        if c == b'"' {
             let v = self.string()?;
             return Ok(mk_str(&v));
         }
-        let rest: String = self.s[self.i..].iter().take(40).collect();
         for kw in ["true", "false", "null"] {
-            if rest.starts_with(kw) && !rest[kw.len()..].chars().next().map_or(false, |x| x.is_ascii_alphanumeric() || x == '_') {
-                self.i += kw.len();
+            let kb = kw.as_bytes();
+            if self.b[self.i..].starts_with(kb)
+                && !self.b.get(self.i + kb.len()).is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_')
+            {
+                self.i += kb.len();
                 if kw == "null" {
                     return fail("Cannot convert value: unsupported JSON value null".into());
                 }
                 return Ok(Value::Bool(kw == "true"));
             }
         }
-        // -?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?
-        let start = self.i;
-        let mut j = self.i;
-        let get = |j: usize| -> char { self.s.get(j).copied().unwrap_or('\0') };
-        if get(j) == '-' {
-            j += 1;
+        if c == b'-' || c.is_ascii_digit() {
+            let num = match crate::conform::scan_json_number(self.b, &mut self.i) {
+                Ok(n) => n,
+                Err(msg) => return self.err(msg),
+            };
+            return Ok(Value::Int(num.to_gson_i32() as i64));
         }
-        if get(j) == '0' {
-            j += 1;
-        } else if get(j).is_ascii_digit() {
-            while get(j).is_ascii_digit() {
-                j += 1;
-            }
-        } else {
-            return self.err(&format!("unexpected character '{}'", c));
-        }
-        let mut is_int = true;
-        if get(j) == '.' && get(j + 1).is_ascii_digit() {
-            is_int = false;
-            j += 1;
-            while get(j).is_ascii_digit() {
-                j += 1;
-            }
-        }
-        if get(j) == 'e' || get(j) == 'E' {
-            let mut k = j + 1;
-            if get(k) == '+' || get(k) == '-' {
-                k += 1;
-            }
-            if get(k).is_ascii_digit() {
-                while get(k).is_ascii_digit() {
-                    k += 1;
-                }
-                is_int = false;
-                j = k;
-            }
-        }
-        let text: String = self.s[start..j].iter().collect();
-        self.i = j;
-        // Gson's getAsInt(): integers wrap to 32 bits, fractions are truncated.
-        if is_int {
-            let n: i128 = text.parse().unwrap_or(0);
-            return Ok(Value::Int(n as i32 as i64));
-        }
-        let x: f64 = text.parse::<f64>().unwrap_or(0.0).trunc();
-        Ok(Value::Int(if x.is_finite() { (x as i128) as i32 as i64 } else { 0 }))
+        self.err(&format!("unexpected character '{}'", c as char))
     }
     fn string(&mut self) -> R<String> {
-        let mut o = String::new();
-        self.i += 1;
-        loop {
-            let c = match self.at() {
-                Some(c) => c,
-                None => return self.err("unterminated string"),
-            };
-            self.i += 1;
-            if c == '"' {
-                return Ok(o);
-            }
-            if c != '\\' {
-                o.push(c);
-                continue;
-            }
-            let e = self.at();
-            self.i += 1;
-            match e {
-                Some('n') => o.push('\n'),
-                Some('t') => o.push('\t'),
-                Some('r') => o.push('\r'),
-                Some('b') => o.push('\x08'),
-                Some('f') => o.push('\x0c'),
-                Some('u') => {
-                    let h: String = self.s[self.i.min(self.s.len())..(self.i + 4).min(self.s.len())].iter().collect();
-                    match u32::from_str_radix(&h, 16) {
-                        Ok(cp) if h.len() == 4 => o.push(char::from_u32(cp).unwrap_or('\u{fffd}')),
-                        _ => return self.err("bad \\u escape"),
-                    }
-                    self.i += 4;
-                }
-                Some(x @ ('"' | '\\' | '/' | '\'')) => o.push(x),
-                _ => return self.err("bad escape sequence"),
-            }
+        match crate::conform::decode_json_string(self.b, &mut self.i) {
+            Ok(s) => Ok(s),
+            Err(msg) => self.err(msg),
         }
     }
 }
@@ -1625,10 +1966,9 @@ fn overrides() -> Vec<Ov> {
     }));
     v.push(("SequencesExt", "Front", 0, false, |_, a| {
         if let Value::Str(s) = &a[0] {
-            let st = string(*s);
-            let mut c: Vec<char> = st.chars().collect();
-            c.pop();
-            return Ok(mk_str(&c.into_iter().collect::<String>()));
+            let mut u: Vec<u16> = string(*s).encode_utf16().collect();
+            u.pop();
+            return Ok(mk_str(&String::from_utf16_lossy(&u)));
         }
         let s = seq(&a[0], "Front", 0)?;
         Ok(tuple_of(if s.is_empty() { vec![] } else { s[..s.len() - 1].to_vec() }))

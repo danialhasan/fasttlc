@@ -106,6 +106,291 @@ fn json_str(s: &str, o: &mut String) {
     o.push('"');
 }
 
+/// Parses 4 ASCII hex digits starting at `*pos` and advances `*pos` by 4.
+fn parse_hex4(b: &[u8], pos: &mut usize) -> Result<u32, &'static str> {
+    if *pos + 4 > b.len() {
+        return Err("invalid \\u escape in a JSON string");
+    }
+    let slice = &b[*pos..*pos + 4];
+    let mut val: u32 = 0;
+    for &byte in slice {
+        let d = match byte {
+            b'0'..=b'9' => (byte - b'0') as u32,
+            b'a'..=b'f' => (byte - b'a' + 10) as u32,
+            b'A'..=b'F' => (byte - b'A' + 10) as u32,
+            _ => return Err("invalid \\u escape in a JSON string"),
+        };
+        val = (val << 4) | d;
+    }
+    *pos += 4;
+    Ok(val)
+}
+
+/// Strict RFC-8259 JSON string decoder shared by `conform` and `stdlib::Json`.
+///
+/// Expects `*pos` to point at the opening `"` byte and advances `*pos` past the closing `"`.
+/// Properly combines UTF-16 high+low surrogate pairs, rejects lone high or low surrogates
+/// (never swallowing characters after an unpaired high surrogate), and rejects all unescaped
+/// control characters `0x00..=0x1F`.
+pub(crate) fn decode_json_string(b: &[u8], pos: &mut usize) -> Result<String, &'static str> {
+    if b.get(*pos) != Some(&b'"') {
+        return Err("expected opening '\"' for JSON string");
+    }
+    *pos += 1;
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let c = match b.get(*pos).copied() {
+            Some(c) => c,
+            None => return Err("unterminated JSON string"),
+        };
+        *pos += 1;
+        match c {
+            b'"' => break,
+            0x00..=0x1F => {
+                if c == b'\n' {
+                    return Err("unterminated JSON string");
+                }
+                return Err("unescaped control character in a JSON string");
+            }
+            b'\\' => {
+                let e = match b.get(*pos).copied() {
+                    Some(e) => e,
+                    None => return Err("unterminated JSON string"),
+                };
+                *pos += 1;
+                let ch = match e {
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    b'/' => '/',
+                    b'b' => '\x08',
+                    b'f' => '\x0c',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    b'u' => {
+                        let hi = parse_hex4(b, pos)?;
+                        if (0xD800..=0xDBFF).contains(&hi) {
+                            if !b[*pos..].starts_with(b"\\u") {
+                                return Err("unpaired high surrogate in a JSON string");
+                            }
+                            *pos += 2;
+                            let lo = parse_hex4(b, pos)?;
+                            if !(0xDC00..=0xDFFF).contains(&lo) {
+                                return Err("unpaired high surrogate in a JSON string");
+                            }
+                            let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                            char::from_u32(cp).ok_or("invalid Unicode scalar in a JSON string")?
+                        } else if (0xDC00..=0xDFFF).contains(&hi) {
+                            return Err("unpaired low surrogate in a JSON string");
+                        } else {
+                            char::from_u32(hi).ok_or("invalid Unicode scalar in a JSON string")?
+                        }
+                    }
+                    _ => return Err("invalid escape in a JSON string"),
+                };
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            c => out.push(c),
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid UTF-8 in a JSON string")
+}
+
+/// A syntactically validated RFC-8259 JSON number decomposed into exact decimal components.
+pub(crate) struct ScannedJsonNumber<'a> {
+    pub raw: &'a str,
+    pub neg: bool,
+    pub int_digits: &'a [u8],
+    pub frac_digits: &'a [u8],
+    pub exp_neg: bool,
+    pub exp_digits: &'a [u8],
+}
+
+impl<'a> ScannedJsonNumber<'a> {
+    #[inline]
+    fn digit_at(&self, idx: usize) -> u8 {
+        if idx < self.int_digits.len() {
+            self.int_digits[idx] - b'0'
+        } else {
+            self.frac_digits[idx - self.int_digits.len()] - b'0'
+        }
+    }
+
+    fn nonzero_bounds(&self) -> Option<(usize, usize)> {
+        let total = self.int_digits.len() + self.frac_digits.len();
+        let mut first = None;
+        let mut last = 0usize;
+        for idx in 0..total {
+            if self.digit_at(idx) != 0 {
+                if first.is_none() {
+                    first = Some(idx);
+                }
+                last = idx;
+            }
+        }
+        first.map(|f| (f, last))
+    }
+
+    /// Exact signed exponent if it fits in `i128`; `None` if it overflows `i128`.
+    fn exp_i128(&self) -> Option<i128> {
+        if self.exp_digits.is_empty() {
+            return Some(0);
+        }
+        let mut acc: i128 = 0;
+        for &c in self.exp_digits {
+            let d = (c - b'0') as i128;
+            if self.exp_neg {
+                acc = acc.checked_mul(10)?.checked_sub(d)?;
+            } else {
+                acc = acc.checked_mul(10)?.checked_add(d)?;
+            }
+        }
+        Some(acc)
+    }
+
+    /// Returns `Some(i)` iff the exact decimal value is an integer within `i64::MIN..=i64::MAX`.
+    /// Never rounds through `f64`, so `1.00000000000000001` and `1e-400` return `None`.
+    pub(crate) fn to_exact_i64(&self) -> Option<i64> {
+        let Some((first_nz, last_nz)) = self.nonzero_bounds() else {
+            return Some(0);
+        };
+        let exp = self.exp_i128()?;
+        let p_last = (self.int_digits.len() as i128).checked_sub(1)?.checked_sub(last_nz as i128)?.checked_add(exp)?;
+        if p_last < 0 {
+            return None;
+        }
+        let sig_len = (last_nz - first_nz + 1) as i128;
+        if sig_len.saturating_add(p_last) > 19 {
+            return None;
+        }
+        let mut mag: u64 = 0;
+        for idx in first_nz..=last_nz {
+            mag = mag.checked_mul(10)?.checked_add(self.digit_at(idx) as u64)?;
+        }
+        for _ in 0..p_last {
+            mag = mag.checked_mul(10)?;
+        }
+        if self.neg {
+            let max_neg = (i64::MAX as u64) + 1;
+            if mag <= max_neg {
+                Some(0u64.wrapping_sub(mag) as i64)
+            } else {
+                None
+            }
+        } else if mag <= i64::MAX as u64 {
+            Some(mag as i64)
+        } else {
+            None
+        }
+    }
+
+    /// Exact Gson `LazilyParsedNumber.intValue()` (`BigDecimal.intValue()`):
+    /// truncates any fractional digits toward zero without floating-point rounding,
+    /// then takes the exact low 32 bits as a signed two's-complement `i32`.
+    pub(crate) fn to_gson_i32(&self) -> i32 {
+        let Some((first_nz, last_nz)) = self.nonzero_bounds() else {
+            return 0;
+        };
+        let Some(exp) = self.exp_i128() else {
+            // Huge negative exponent -> |x| < 1 -> truncates to 0.
+            // Huge positive exponent (>= 32) -> multiple of 10^32 -> 0 mod 2^32.
+            return 0;
+        };
+        let int_len = self.int_digits.len() as i128;
+        let p_first = (int_len - 1 - (first_nz as i128)).saturating_add(exp);
+        if p_first < 0 {
+            return 0;
+        }
+        let cut = (int_len - 1).saturating_add(exp);
+        let end_idx = cut.min(last_nz as i128) as usize;
+        let zeros = cut.saturating_sub(end_idx as i128).max(0);
+        if zeros >= 32 {
+            return 0;
+        }
+        let mut rem: u32 = 0;
+        for idx in first_nz..=end_idx {
+            rem = rem.wrapping_mul(10).wrapping_add(self.digit_at(idx) as u32);
+        }
+        for _ in 0..zeros {
+            rem = rem.wrapping_mul(10);
+        }
+        if self.neg {
+            rem = rem.wrapping_neg();
+        }
+        rem as i32
+    }
+}
+
+/// Strict RFC-8259 JSON number scanner shared by `conform` and `stdlib::Json`.
+///
+/// Grammar: `[ '-' ] ( '0' | [1-9][0-9]* ) [ '.' [0-9]+ ] [ [eE] [ '+' | '-' ] [0-9]+ ]`.
+pub(crate) fn scan_json_number<'a>(b: &'a [u8], pos: &mut usize) -> Result<ScannedJsonNumber<'a>, &'static str> {
+    let start = *pos;
+    let neg = if b.get(*pos) == Some(&b'-') {
+        *pos += 1;
+        true
+    } else {
+        false
+    };
+    let int_start = *pos;
+    match b.get(*pos).copied() {
+        Some(b'0') => {
+            *pos += 1;
+            if matches!(b.get(*pos), Some(b'0'..=b'9')) {
+                return Err("leading zero in a JSON number");
+            }
+        }
+        Some(b'1'..=b'9') => {
+            *pos += 1;
+            while matches!(b.get(*pos), Some(b'0'..=b'9')) {
+                *pos += 1;
+            }
+        }
+        _ => return Err("invalid JSON number"),
+    }
+    let int_digits = &b[int_start..*pos];
+    let frac_digits = if b.get(*pos) == Some(&b'.') {
+        *pos += 1;
+        let frac_start = *pos;
+        if !matches!(b.get(*pos), Some(b'0'..=b'9')) {
+            return Err("invalid JSON number");
+        }
+        while matches!(b.get(*pos), Some(b'0'..=b'9')) {
+            *pos += 1;
+        }
+        &b[frac_start..*pos]
+    } else {
+        &b[*pos..*pos]
+    };
+    let (exp_neg, exp_digits) = if matches!(b.get(*pos), Some(b'e' | b'E')) {
+        *pos += 1;
+        let eneg = match b.get(*pos) {
+            Some(b'-') => {
+                *pos += 1;
+                true
+            }
+            Some(b'+') => {
+                *pos += 1;
+                false
+            }
+            _ => false,
+        };
+        let exp_start = *pos;
+        if !matches!(b.get(*pos), Some(b'0'..=b'9')) {
+            return Err("invalid JSON number");
+        }
+        while matches!(b.get(*pos), Some(b'0'..=b'9')) {
+            *pos += 1;
+        }
+        (eneg, &b[exp_start..*pos])
+    } else {
+        (false, &b[*pos..*pos])
+    };
+    let raw = std::str::from_utf8(&b[start..*pos]).map_err(|_| "invalid JSON number")?;
+    Ok(ScannedJsonNumber { raw, neg, int_digits, frac_digits, exp_neg, exp_digits })
+}
+
 /// A JSON syntax error: message and 1-based line.
 #[derive(Debug, Clone)]
 pub struct JsonError {
@@ -182,6 +467,7 @@ impl<'a> JsonParser<'a> {
             Some(b'{') => {
                 self.pos += 1;
                 let mut items = vec![];
+                let mut seen_keys: HashSet<String> = HashSet::new();
                 self.ws();
                 if self.peek() == Some(b'}') {
                     self.pos += 1;
@@ -193,6 +479,9 @@ impl<'a> JsonParser<'a> {
                         return self.fail("expected a string key in a JSON object");
                     }
                     let k = self.string()?;
+                    if !seen_keys.insert(k.clone()) {
+                        return self.fail(&format!("duplicate key {:?} in a JSON object", k));
+                    }
                     self.ws();
                     if self.peek() != Some(b':') {
                         return self.fail("expected ':' after a JSON object key");
@@ -216,92 +505,17 @@ impl<'a> JsonParser<'a> {
         }
     }
     fn number(&mut self) -> Result<Json, JsonError> {
-        let start = self.pos;
-        let mut integral = true;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
+        let num = scan_json_number(self.b, &mut self.pos).map_err(|m| JsonError { message: m.to_string(), line: self.line })?;
+        if let Some(i) = num.to_exact_i64() {
+            return Ok(Json::Int(i));
         }
-        while let Some(c) = self.peek() {
-            match c {
-                b'0'..=b'9' => {}
-                b'.' | b'e' | b'E' | b'+' | b'-' => integral = false,
-                _ => break,
-            }
-            self.pos += 1;
-        }
-        let t = std::str::from_utf8(&self.b[start..self.pos]).unwrap_or("");
-        if integral {
-            if let Ok(i) = t.parse::<i64>() {
-                return Ok(Json::Int(i));
-            }
-        }
-        match t.parse::<f64>() {
-            // 1.0 and 1e3 are integers; anything larger than 2^53 written as a float has lost digits
-            Ok(f) if !integral && f.fract() == 0.0 && f.abs() <= 9007199254740992.0 => Ok(Json::Int(f as i64)),
+        match num.raw.parse::<f64>() {
             Ok(f) => Ok(Json::Num(f)),
             Err(_) => self.fail("invalid JSON number"),
         }
     }
-    fn hex4(&mut self) -> Result<u32, JsonError> {
-        if self.pos + 4 > self.b.len() {
-            return self.fail("invalid \\u escape in a JSON string");
-        }
-        let t = std::str::from_utf8(&self.b[self.pos..self.pos + 4]).unwrap_or("");
-        match u32::from_str_radix(t, 16) {
-            Ok(v) => {
-                self.pos += 4;
-                Ok(v)
-            }
-            Err(_) => self.fail("invalid \\u escape in a JSON string"),
-        }
-    }
     fn string(&mut self) -> Result<String, JsonError> {
-        self.pos += 1; // opening quote
-        let mut out: Vec<u8> = vec![];
-        loop {
-            let c = match self.peek() {
-                Some(c) => c,
-                None => return self.fail("unterminated JSON string"),
-            };
-            self.pos += 1;
-            match c {
-                b'"' => break,
-                b'\n' => return self.fail("unterminated JSON string"),
-                b'\\' => {
-                    let e = match self.peek() {
-                        Some(e) => e,
-                        None => return self.fail("unterminated JSON string"),
-                    };
-                    self.pos += 1;
-                    let ch = match e {
-                        b'"' => '"',
-                        b'\\' => '\\',
-                        b'/' => '/',
-                        b'b' => '\x08',
-                        b'f' => '\x0c',
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        b'u' => {
-                            let mut cp = self.hex4()?;
-                            if (0xD800..0xDC00).contains(&cp) && self.b[self.pos..].starts_with(b"\\u") {
-                                self.pos += 2;
-                                let lo = self.hex4()?;
-                                if (0xDC00..0xE000).contains(&lo) {
-                                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                                }
-                            }
-                            char::from_u32(cp).unwrap_or('\u{FFFD}')
-                        }
-                        _ => return self.fail("invalid escape in a JSON string"),
-                    };
-                    let mut buf = [0u8; 4];
-                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                }
-                c => out.push(c),
-            }
-        }
-        Ok(String::from_utf8_lossy(&out).into_owned())
+        decode_json_string(self.b, &mut self.pos).map_err(|m| JsonError { message: m.to_string(), line: self.line })
     }
 }
 
@@ -676,6 +890,10 @@ struct Node {
     action: i32,
     /// index of the observation this state was matched to (NONE: an unobserved state)
     obs: u32,
+    /// First invariant violation along this node's history: `(invariant_name, line)`.
+    violated: Option<(String, usize)>,
+    /// Whether configuration invariants have been evaluated directly on this node's state.
+    inv_checked: bool,
 }
 
 /// One state of a behaviour that matches the trace.
@@ -794,6 +1012,46 @@ struct Advance {
     over_limit: bool,
 }
 
+fn same_state(a: &StateRef, b: &StateRef, n: usize) -> bool {
+    (0..n).all(|i| !a.is_undef(i) && !b.is_undef(i) && matches!(val_eq(&a.get(i), &b.get(i)), Ok(true)))
+}
+
+/// Hash-bucketed exact state set: compares states with `same_state` on hash collision so distinct
+/// states with equal hashes are never collapsed.
+#[derive(Default)]
+struct StateSet {
+    buckets: HashMap<u64, Vec<StateRef>>,
+}
+impl StateSet {
+    fn contains(&self, h: u64, s: &StateRef, n: usize) -> bool {
+        self.buckets.get(&h).is_some_and(|b| b.iter().any(|existing| same_state(existing, s, n)))
+    }
+    fn insert(&mut self, h: u64, s: StateRef, n: usize) -> bool {
+        let bucket = self.buckets.entry(h).or_default();
+        if bucket.iter().any(|existing| same_state(existing, &s, n)) {
+            return false;
+        }
+        bucket.push(s);
+        true
+    }
+}
+
+/// Hash-bucketed exact `(action, state)` set for diagnostics.
+#[derive(Default)]
+struct ActionStateSet {
+    buckets: HashMap<(i64, u64), Vec<StateRef>>,
+}
+impl ActionStateSet {
+    fn insert(&mut self, act: i64, h: u64, s: StateRef, n: usize) -> bool {
+        let bucket = self.buckets.entry((act, h)).or_default();
+        if bucket.iter().any(|existing| same_state(existing, &s, n)) {
+            return false;
+        }
+        bucket.push(s);
+        true
+    }
+}
+
 fn state_hash(s: &StateRef, n: usize) -> R<u64> {
     let mut h = Hasher::new();
     s.with(|vals| -> R<()> {
@@ -846,43 +1104,128 @@ impl<'a> Engine<'a> {
         Ok(None)
     }
 
+    /// Evaluates configuration invariants on `s`. Returns `Ok(Some(name))` on the first violation,
+    /// `Ok(None)` when all invariants hold, or `Err` on an evaluation failure.
+    fn first_invariant_violation(&self, s: &StateRef) -> R<Option<String>> {
+        for inv in &self.model.invariants {
+            match self.ck.eval_pred(inv, s, None) {
+                Ok(true) => {}
+                Ok(false) => return Ok(Some(inv.name.clone())),
+                Err(e) => {
+                    return Err(Box::new(Fail::Check {
+                        status: "error",
+                        message: format!("Evaluating invariant {} failed.\n{}", inv.name, self.describe(&e)),
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Evaluates invariants on node `id` once if not yet checked, storing any violation on the node.
+    fn ensure_node_invariants(&mut self, id: u32, line: usize) -> R<()> {
+        if self.model.invariants.is_empty() || self.nodes[id as usize].inv_checked {
+            return Ok(());
+        }
+        self.nodes[id as usize].inv_checked = true;
+        if self.nodes[id as usize].violated.is_some() {
+            return Ok(());
+        }
+        let s = self.nodes[id as usize].state.clone();
+        if let Some(name) = self.first_invariant_violation(&s)? {
+            self.nodes[id as usize].violated = Some((name, line));
+        }
+        Ok(())
+    }
+
     /// The states matching observation `oi` that are reachable from `frontier`: by no step (`zero`), or by
     /// up to `steps` unobserved steps followed by one step of the observed action.
-    fn advance(&mut self, frontier: &[u32], oi: usize, zero: Zero, steps: Option<u32>) -> R<Advance> {
+    fn advance(&mut self, frontier: &[u32], oi: usize, zero: Zero, steps: Option<u32>, check_invs: bool) -> R<Advance> {
         let n = self.nvars();
+        let obs_line = self.obs[oi].line;
         let mask = self.action_mask(oi);
         let mut next: Vec<u32> = vec![];
-        let mut matched: HashSet<u64> = HashSet::new();
-        let mut visited: HashSet<u64> = HashSet::new();
+        // Separate exact-state dedup sets for invariant-safe vs invariant-violated histories so a
+        // violated history reaching a state can never block a safe history reaching the same state.
+        let mut matched_safe = StateSet::default();
+        let mut matched_viol = StateSet::default();
+        let mut visited_safe = StateSet::default();
+        let mut visited_viol = StateSet::default();
+        // Distinct states created during this advance step (each state counted at most once).
+        let mut counted = StateSet::default();
         let mut created = 0usize;
+
+        // Expand safe frontier nodes before violated ones so safe paths win ties naturally.
+        let mut ordered_frontier: Vec<u32> = Vec::with_capacity(frontier.len());
         for &f in frontier {
+            if self.nodes[f as usize].violated.is_none() {
+                ordered_frontier.push(f);
+            }
+        }
+        for &f in frontier {
+            if self.nodes[f as usize].violated.is_some() {
+                ordered_frontier.push(f);
+            }
+        }
+
+        for &f in &ordered_frontier {
             let s = self.nodes[f as usize].state.clone();
             let h = state_hash(&s, n)?;
-            visited.insert(h);
             match zero {
                 Zero::No => {}
                 Zero::Tag => {
-                    if self.obs_match(oi, &s) && matched.insert(h) {
-                        self.nodes[f as usize].obs = oi as u32;
-                        next.push(f);
+                    if self.obs_match(oi, &s) {
+                        if check_invs {
+                            self.ensure_node_invariants(f, obs_line)?;
+                        }
+                        let is_safe = self.nodes[f as usize].violated.is_none();
+                        let accepted = if is_safe {
+                            matched_safe.insert(h, s.clone(), n)
+                        } else {
+                            !matched_safe.contains(h, &s, n) && matched_viol.insert(h, s.clone(), n)
+                        };
+                        if accepted {
+                            self.nodes[f as usize].obs = oi as u32;
+                            next.push(f);
+                        }
                     }
                 }
                 Zero::Stutter => {
-                    if self.obs_match(oi, &s) && matched.insert(h) {
-                        next.push(self.nodes.len() as u32);
-                        self.nodes.push(Node { state: s, parent: f, action: ACT_STUTTER, obs: oi as u32 });
+                    if self.obs_match(oi, &s) {
+                        if check_invs {
+                            self.ensure_node_invariants(f, obs_line)?;
+                        }
+                        let viol = self.nodes[f as usize].violated.clone();
+                        let inv_checked = self.nodes[f as usize].inv_checked;
+                        let is_safe = viol.is_none();
+                        let accepted = if is_safe {
+                            matched_safe.insert(h, s.clone(), n)
+                        } else {
+                            !matched_safe.contains(h, &s, n) && matched_viol.insert(h, s.clone(), n)
+                        };
+                        if accepted {
+                            next.push(self.nodes.len() as u32);
+                            self.nodes.push(Node { state: s.clone(), parent: f, action: ACT_STUTTER, obs: oi as u32, violated: viol, inv_checked });
+                        }
                     }
                 }
+            }
+            if self.nodes[f as usize].violated.is_none() {
+                visited_safe.insert(h, s, n);
+            } else if !visited_safe.contains(h, &s, n) {
+                visited_viol.insert(h, s, n);
             }
         }
         let hidden = match steps {
             Some(h) => h,
             None => return Ok(Advance { next, over_limit: false }),
         };
-        let mut level: Vec<u32> = frontier.to_vec();
+        let mut level: Vec<u32> = ordered_frontier;
         let mut succs: Vec<StateRef> = vec![];
         let mut acts: Vec<u32> = vec![];
         for depth in 0..=hidden {
+            // Keep safe nodes ahead of violated nodes at every BFS depth.
+            level.sort_by_key(|&id| self.nodes[id as usize].violated.is_some());
             let mut new_level: Vec<u32> = vec![];
             for &f in &level {
                 let s = self.nodes[f as usize].state.clone();
@@ -891,8 +1234,19 @@ impl<'a> Engine<'a> {
                 self.ck.successors(&s, &mut succs, &mut acts)?;
                 for (t, &ai) in succs.iter().zip(acts.iter()) {
                     let h = state_hash(t, n)?;
-                    let want_match = mask.as_ref().map_or(true, |m| m[ai as usize]) && !matched.contains(&h) && self.obs_match(oi, t);
-                    let want_hidden = depth < hidden && !visited.contains(&h);
+                    let can_match = mask.as_ref().is_none_or(|m| m[ai as usize]) && self.obs_match(oi, t);
+                    let can_hidden = depth < hidden;
+                    if !can_match && !can_hidden {
+                        continue;
+                    }
+                    // Check parent invariants lazily only when stepping from an unlogged initial state.
+                    if check_invs && !self.nodes[f as usize].inv_checked {
+                        self.ensure_node_invariants(f, obs_line)?;
+                    }
+                    let parent_viol = self.nodes[f as usize].violated.clone();
+                    let parent_safe = parent_viol.is_none();
+                    let want_match = can_match && !matched_safe.contains(h, t, n) && (parent_safe || !matched_viol.contains(h, t, n));
+                    let want_hidden = can_hidden && !visited_safe.contains(h, t, n) && (parent_safe || !visited_viol.contains(h, t, n));
                     if !want_match && !want_hidden {
                         continue;
                     }
@@ -903,17 +1257,41 @@ impl<'a> Engine<'a> {
                         }
                         continue;
                     }
-                    if want_match {
-                        matched.insert(h);
-                        next.push(self.nodes.len() as u32);
-                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: oi as u32 });
+                    // Propagate parent violation or check invariants on this successor (including hidden intermediates).
+                    let (child_viol, inv_checked) = if parent_viol.is_some() {
+                        (parent_viol, true)
+                    } else if check_invs && !self.model.invariants.is_empty() {
+                        let v = self.first_invariant_violation(t)?.map(|name| (name, obs_line));
+                        (v, true)
+                    } else {
+                        (None, false)
+                    };
+                    let child_safe = child_viol.is_none();
+                    let do_match = want_match
+                        && if child_safe {
+                            matched_safe.insert(h, t.clone(), n)
+                        } else {
+                            !matched_safe.contains(h, t, n) && matched_viol.insert(h, t.clone(), n)
+                        };
+                    let do_hidden = want_hidden
+                        && if child_safe {
+                            visited_safe.insert(h, t.clone(), n)
+                        } else {
+                            !visited_safe.contains(h, t, n) && visited_viol.insert(h, t.clone(), n)
+                        };
+                    if !do_match && !do_hidden {
+                        continue;
+                    }
+                    if counted.insert(h, t.clone(), n) {
                         created += 1;
                     }
-                    if want_hidden {
-                        visited.insert(h);
+                    if do_match {
+                        next.push(self.nodes.len() as u32);
+                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: oi as u32, violated: child_viol.clone(), inv_checked });
+                    }
+                    if do_hidden {
                         new_level.push(self.nodes.len() as u32);
-                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: NONE });
-                        created += 1;
+                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: NONE, violated: child_viol, inv_checked });
                     }
                     if created > self.opts.limit {
                         return Ok(Advance { next, over_limit: true });
@@ -961,7 +1339,7 @@ impl<'a> Engine<'a> {
         let mask = self.action_mask(oi);
         // every step the spec allows here: (action, state after it)
         let mut cands: Vec<(Option<usize>, StateRef)> = vec![];
-        let mut seen: HashSet<(i64, u64)> = HashSet::new();
+        let mut seen = ActionStateSet::default();
         let n = self.nvars();
         if first_state {
             for &f in frontier {
@@ -975,7 +1353,7 @@ impl<'a> Engine<'a> {
                 acts.clear();
                 self.ck.successors(&s, &mut succs, &mut acts)?;
                 for (t, &ai) in succs.iter().zip(acts.iter()) {
-                    if seen.insert((ai as i64, state_hash(t, n)?)) && self.constraint_violated(Some(&s), t)?.is_none() {
+                    if seen.insert(ai as i64, state_hash(t, n)?, t.clone(), n) && self.constraint_violated(Some(&s), t)?.is_none() {
                         cands.push((Some(ai as usize), t.clone()));
                     }
                 }
@@ -1097,7 +1475,7 @@ impl<'a> Engine<'a> {
         for extra in 1..=3u32 {
             let h = self.opts.hidden + extra;
             let steps = if first_state { Some(h - 1) } else { Some(h) };
-            let found = matches!(self.advance(frontier, oi, Zero::No, steps), Ok(a) if !a.next.is_empty());
+            let found = matches!(self.advance(frontier, oi, Zero::No, steps, false), Ok(a) if !a.next.is_empty());
             self.nodes.truncate(keep);
             if found {
                 rep.hints.push(format!(
@@ -1162,11 +1540,12 @@ fn run(eng: &mut Engine) -> R<Report> {
     let n = eng.nvars();
     // the initial states
     let mut frontier: Vec<u32> = vec![];
-    let mut seen: HashSet<u64> = HashSet::new();
+    let mut seen = StateSet::default();
     for s in eng.ck.enumerate_init()? {
-        if seen.insert(state_hash(&s, n)?) && eng.constraint_violated(None, &s)?.is_none() {
+        let h = state_hash(&s, n)?;
+        if seen.insert(h, s.clone(), n) && eng.constraint_violated(None, &s)?.is_none() {
             frontier.push(eng.nodes.len() as u32);
-            eng.nodes.push(Node { state: s, parent: NONE, action: ACT_INIT, obs: NONE });
+            eng.nodes.push(Node { state: s, parent: NONE, action: ACT_INIT, obs: NONE, violated: None, inv_checked: false });
             if frontier.len() > eng.opts.limit {
                 let mut r = Report::new("limit", format!("The spec has more than {} initial states.", eng.opts.limit));
                 r.hints.push("Raise the limit with -limit N.".into());
@@ -1186,7 +1565,7 @@ fn run(eng: &mut Engine) -> R<Report> {
             (if eng.opts.stutter && plain { Zero::Stutter } else { Zero::No }, Some(eng.opts.hidden))
         };
         eng.cut = 0;
-        let adv = eng.advance(&frontier, oi, zero, steps)?;
+        let adv = eng.advance(&frontier, oi, zero, steps, true)?;
         if adv.over_limit {
             let mut r = Report::new(
                 "limit",
@@ -1210,61 +1589,97 @@ fn run(eng: &mut Engine) -> R<Report> {
             eng.diagnose(&frontier, oi, &mut r)?;
             r.notes = notes;
             if eng.opts.behavior && last.is_some() {
-                r.behavior = Some(eng.behavior_to(frontier[0]));
+                let pick = frontier.iter().copied().find(|&id| eng.nodes[id as usize].violated.is_none()).unwrap_or(frontier[0]);
+                r.behavior = Some(eng.behavior_to(pick));
             }
             return Ok(r);
         }
-        // invariants of the configuration on the matched states
+        // Check invariants on any matched nodes not yet checked, deduplicating violated states
+        // superseded by a safe history reaching the exact same state.
+        let mut next_nodes = adv.next;
         if !model.invariants.is_empty() {
-            let mut violated: Vec<(u32, &str)> = vec![];
-            for &id in &adv.next {
-                let s = eng.nodes[id as usize].state.clone();
-                for inv in &model.invariants {
-                    match eng.ck.eval_pred(inv, &s, None) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            violated.push((id, &inv.name));
-                            break;
-                        }
-                        Err(e) => return Ok(Report::new("error", format!("Evaluating invariant {} failed.\n{}", inv.name, eng.describe(&e)))),
+            for &id in &next_nodes {
+                eng.ensure_node_invariants(id, line)?;
+            }
+            let mut safe_states = StateSet::default();
+            for &id in &next_nodes {
+                if eng.nodes[id as usize].violated.is_none() {
+                    let s = eng.nodes[id as usize].state.clone();
+                    let h = state_hash(&s, n)?;
+                    safe_states.insert(h, s, n);
+                }
+            }
+            let mut pruned_next: Vec<u32> = Vec::with_capacity(next_nodes.len());
+            for &id in &next_nodes {
+                if eng.nodes[id as usize].violated.is_none() {
+                    pruned_next.push(id);
+                } else {
+                    let s = &eng.nodes[id as usize].state;
+                    let h = state_hash(s, n)?;
+                    if !safe_states.contains(h, s, n) {
+                        pruned_next.push(id);
                     }
                 }
             }
-            if violated.len() == adv.next.len() {
-                let (id, name) = violated[0];
-                let mut r = Report::new("invariant", format!("Invariant {} is violated by the recorded behaviour at line {}.", name, line));
-                r.name = Some(name.to_string());
-                r.line = Some(line);
+            next_nodes = pruned_next;
+            let safe_count = next_nodes.iter().filter(|&&id| eng.nodes[id as usize].violated.is_none()).count();
+            if safe_count == 0 {
+                let id = next_nodes[0];
+                let (name, viol_line) = eng.nodes[id as usize].violated.clone().unwrap();
+                let mut r = Report::new("invariant", format!("Invariant {} is violated by the recorded behaviour at line {}.", name, viol_line));
+                r.name = Some(name);
+                r.line = Some(viol_line);
                 r.matched = oi + 1;
-                r.candidates = adv.next.len();
-                r.last_matched = Some((index, line, adv.next.len()));
+                r.candidates = next_nodes.len();
+                r.last_matched = Some((index, line, next_nodes.len()));
                 r.behavior = Some(eng.behavior_to(id));
                 r.notes = notes;
                 return Ok(r);
             }
-            for (_, name) in &violated {
-                if inv_noted.insert(name.to_string(), ()).is_none() {
-                    let k = violated.iter().filter(|v| v.1 == *name).count();
+            let violated_here: Vec<(u32, String)> = next_nodes
+                .iter()
+                .filter_map(|&id| match &eng.nodes[id as usize].violated {
+                    Some((name, vl)) if *vl == line => Some((id, name.clone())),
+                    _ => None,
+                })
+                .collect();
+            for (_, name) in &violated_here {
+                if inv_noted.insert(name.clone(), ()).is_none() {
+                    let k = violated_here.iter().filter(|v| v.1 == *name).count();
                     notes.push(format!(
                         "Invariant {} is violated in {} of the {} spec states consistent with the trace at line {}. The trace does not say which state the system was in; model-check the spec.",
                         name,
                         k,
-                        adv.next.len(),
+                        next_nodes.len(),
                         line
                     ));
                 }
             }
         }
-        last = Some((index, line, adv.next.len()));
-        frontier = adv.next;
+        last = Some((index, line, next_nodes.len()));
+        frontier = next_nodes;
+    }
+    let safe_frontier: Vec<u32> = frontier.iter().copied().filter(|&id| eng.nodes[id as usize].violated.is_none()).collect();
+    if safe_frontier.is_empty() && !frontier.is_empty() {
+        let id = frontier[0];
+        let (name, viol_line) = eng.nodes[id as usize].violated.clone().unwrap();
+        let mut r = Report::new("invariant", format!("Invariant {} is violated by the recorded behaviour at line {}.", name, viol_line));
+        r.name = Some(name);
+        r.line = Some(viol_line);
+        r.matched = eng.obs.len();
+        r.candidates = frontier.len();
+        r.last_matched = last;
+        r.behavior = Some(eng.behavior_to(id));
+        r.notes = notes;
+        return Ok(r);
     }
     let mut r = Report::new("conforms", String::new());
     r.matched = eng.obs.len();
-    r.candidates = frontier.len();
+    r.candidates = safe_frontier.len();
     r.last_matched = last;
     r.notes = notes;
     if eng.opts.behavior {
-        r.behavior = Some(eng.behavior_to(frontier[0]));
+        r.behavior = Some(eng.behavior_to(safe_frontier[0]));
     }
     Ok(r)
 }
@@ -1547,11 +1962,17 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         match a {
             "-config" => {
                 i += 1;
-                config = argv.get(i).cloned();
+                config = match argv.get(i) {
+                    Some(v) => Some(v.clone()),
+                    None => return usage_error("-config needs a file path"),
+                };
             }
             "-trace" => {
                 i += 1;
-                trace = argv.get(i).cloned();
+                trace = match argv.get(i) {
+                    Some(v) => Some(v.clone()),
+                    None => return usage_error("-trace needs a file path"),
+                };
             }
             "-hidden" => match number("-hidden") {
                 Ok(n) => opts.hidden = n.min(1_000_000) as u32,
@@ -1594,6 +2015,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         None => return usage_error("Missing trace file (-trace FILE)."),
     };
     let _strict_guard = crate::modules::StrictSanyGuard::enter(strict_sany);
+    let _json_guard = crate::host::JsonModeGuard::enter(json);
     let spec_path = if spec.ends_with(".tla") { spec.clone() } else { format!("{}.tla", spec) };
     let dir = dirname(&path_resolve(&host.cwd(), &spec_path));
     let root_name = basename(&spec_path, ".tla").to_string();
@@ -1614,7 +2036,22 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         if !host.exists(&cfg_path) {
             return err("config", format!("TLC encountered the following error reading the configuration file {}:\nFile not found.", cfg_path));
         }
-        let text = String::from_utf8_lossy(&host.read_file(&cfg_path).unwrap_or_default()).into_owned();
+        let bytes = host.read_file(&cfg_path).map_err(|e| {
+            Box::new(Fail::Tla(TlaError {
+                msg: format!("TLC encountered the following error reading the configuration file {}:\n{}", cfg_path, e),
+                loc: None,
+                module: None,
+                kind: "config",
+            }))
+        })?;
+        let text = String::from_utf8(bytes).map_err(|e| {
+            Box::new(Fail::Tla(TlaError {
+                msg: format!("TLC encountered the following error reading the configuration file {}:\ninvalid UTF-8 ({})", cfg_path, e),
+                loc: None,
+                module: None,
+                kind: "config",
+            }))
+        })?;
         let cfg = crate::cfg::parse_config(&text)?;
         build_model(&root_name, resolve, &cfg, host.clone())
     })();
@@ -1636,7 +2073,10 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         }
     };
     let rep = match host.read_file(&trace) {
-        Ok(bytes) => check_trace(&model, &String::from_utf8_lossy(&bytes), &opts),
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => check_trace(&model, &text, &opts),
+            Err(e) => Report::new("trace-error", format!("trace file is not valid UTF-8: {}", e)),
+        },
         Err(e) => Report::new("trace-error", format!("cannot read the trace file {}", e)),
     };
     if json {

@@ -6,8 +6,9 @@ use crate::checker::*;
 use crate::eval::*;
 use crate::intern::*;
 use crate::model::*;
-use crate::value::Value;
-use std::collections::HashMap;
+use crate::value::{make_record, mk_set, TupleV, Value};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 // ---- live expressions ----
@@ -1682,6 +1683,192 @@ pub(crate) fn expanded(ck: &mut Checker, sid: usize, load: &mut dyn FnMut(&Check
     r
 }
 
+struct TraceTrackerState {
+    real_live_next: usize,
+    var_names: Vec<Name>,
+}
+
+thread_local! {
+    static TRACE_TRACKER: RefCell<Option<TraceTrackerState>> = const { RefCell::new(None) };
+}
+
+struct TraceTrackerGuard(Option<TraceTrackerState>);
+impl TraceTrackerGuard {
+    fn enter(state: TraceTrackerState) -> Self {
+        let prev = TRACE_TRACKER.with(|cell| cell.borrow_mut().replace(state));
+        TraceTrackerGuard(prev)
+    }
+}
+impl Drop for TraceTrackerGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        TRACE_TRACKER.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+fn def_uses_trace(d: &'static crate::modules::Def, seen: &mut HashSet<usize>) -> bool {
+    let d = d.resolved();
+    if !seen.insert(d as *const crate::modules::Def as usize) {
+        return false;
+    }
+    if &*d.module.to_string() == "TLCExt" && &*d.name.to_string() == "Trace" {
+        return true;
+    }
+    if let Some(inst) = &d.inst {
+        if def_uses_trace(inst.orig, seen) || inst.substs.iter().any(|s| expr_uses_trace(s.e, seen)) {
+            return true;
+        }
+    }
+    d.body.get().is_some_and(|b| expr_uses_trace(b, seen))
+}
+
+fn expr_uses_trace(n: N, seen: &mut HashSet<usize>) -> bool {
+    if let E::App { r, .. } = &n.e {
+        match r.get() {
+            Res::Def(d) => {
+                if def_uses_trace(d, seen) {
+                    return true;
+                }
+            }
+            Res::Decl(d) => {
+                if let Some(sd) = d.subst.get() {
+                    if def_uses_trace(sd, seen) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    } else if let E::Let { defs, .. } = &n.e {
+        if defs.iter().any(|d| matches!(d, LetDef::Inst(i) if &*i.module.to_string() == "TLCExt")) {
+            return true;
+        }
+    }
+    let mut found = false;
+    crate::modules::for_children(n, &mut |c| {
+        if !found && expr_uses_trace(c, seen) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn model_uses_trace(model: &Model) -> bool {
+    let mut seen = HashSet::new();
+    let preds = model
+        .inits
+        .iter()
+        .chain(&model.invariants)
+        .chain(&model.implied_inits)
+        .chain(&model.implied_actions)
+        .chain(&model.constraints)
+        .chain(&model.action_constraints)
+        .chain(&model.fairness)
+        .chain(&model.live_props)
+        .chain(&model.view)
+        .chain(&model.alias);
+    for p in preds {
+        if expr_uses_trace(p.e, &mut seen) {
+            return true;
+        }
+    }
+    for a in &model.actions {
+        if expr_uses_trace(a.e, &mut seen) {
+            return true;
+        }
+    }
+    for pc in &model.postconditions {
+        if expr_uses_trace(pc.pred.e, &mut seen) {
+            return true;
+        }
+    }
+    false
+}
+
+fn action_to_record(model: &Model, action: Option<usize>, stuttering: bool) -> Value {
+    use crate::stdlib::js_names;
+    let mk_loc = |loc: &[u32; 4], module: &str| {
+        make_record(
+            &js_names(&["beginLine", "beginColumn", "endLine", "endColumn", "module"]),
+            vec![
+                Value::Int(loc[0] as i64),
+                Value::Int(loc[1] as i64),
+                Value::Int(loc[2] as i64),
+                Value::Int(loc[3] as i64),
+                Value::Str(str_id(module)),
+            ],
+        )
+    };
+    if stuttering {
+        return make_record(
+            &js_names(&["name", "location"]),
+            vec![Value::Str(str_id("Stuttering")), mk_loc(&[0; 4], "")],
+        );
+    }
+    if let Some(ai) = action {
+        if let Some(a) = model.actions.get(ai) {
+            let loc_rec = mk_loc(&a.loc, &a.module);
+            if a.param_vals.is_empty() {
+                return make_record(&js_names(&["name", "location"]), vec![Value::Str(str_id(&a.name)), loc_rec]);
+            }
+            let ctx_names: Vec<StrId> = a.param_vals.iter().map(|(k, _)| str_id(k)).collect();
+            let ctx_vals: Vec<Value> = a.param_vals.iter().map(|(_, v)| v.clone()).collect();
+            let ctx_rec = make_record(&ctx_names, ctx_vals);
+            let params_tup = Value::Tuple(TupleV::rc(a.param_vals.iter().map(|(k, _)| Value::Str(str_id(k))).collect()));
+            return make_record(
+                &js_names(&["name", "location", "context", "parameters"]),
+                vec![Value::Str(str_id(&a.name)), loc_rec, ctx_rec, params_tup],
+            );
+        }
+    }
+    make_record(&js_names(&["name", "location"]), vec![Value::Str(str_id("Unknown")), mk_loc(&[0; 4], "")])
+}
+
+/// Builds a Java TLC-compatible `TLCExt!CounterExample` record `[action |-> ..., state |-> ...]`
+/// from `result.trace` (including lasso or stuttering back-edges for liveness counterexamples).
+pub fn build_counterexample(model: &Model, result: &CheckResult) -> Value {
+    let Some(steps) = result.trace.as_ref() else {
+        return crate::stdlib::empty_counterexample();
+    };
+    if steps.is_empty() {
+        return crate::stdlib::empty_counterexample();
+    }
+    let var_names: Vec<Name> = model.vars.iter().map(|v| v.name).collect();
+    let mut state_nodes: Vec<Value> = Vec::with_capacity(steps.len());
+    let mut action_edges: Vec<Value> = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        let st_rec = crate::stdlib::state_to_record(&var_names, &step.state);
+        let node = Value::Tuple(TupleV::rc(vec![Value::Int((i + 1) as i64), st_rec]));
+        if i > 0 {
+            let act_rec = action_to_record(model, step.action, false);
+            let edge = Value::Tuple(TupleV::rc(vec![state_nodes[i - 1].clone(), act_rec, node.clone()]));
+            action_edges.push(edge);
+        }
+        state_nodes.push(node);
+    }
+    if let Some(loop_idx) = result.loop_to {
+        if loop_idx >= 0 && (loop_idx as usize) < state_nodes.len() {
+            let act_rec = action_to_record(model, result.loop_action, false);
+            let edge = Value::Tuple(TupleV::rc(vec![
+                state_nodes.last().unwrap().clone(),
+                act_rec,
+                state_nodes[loop_idx as usize].clone(),
+            ]));
+            action_edges.push(edge);
+        } else if loop_idx == -1 && !result.finite {
+            let act_rec = action_to_record(model, None, true);
+            let last = state_nodes.last().unwrap().clone();
+            let edge = Value::Tuple(TupleV::rc(vec![last.clone(), act_rec, last]));
+            action_edges.push(edge);
+        }
+    }
+    let state_set = mk_set(state_nodes).unwrap_or_else(|_| Value::Set(crate::value::empty_set()));
+    let action_set = mk_set(action_edges).unwrap_or_else(|_| Value::Set(crate::value::empty_set()));
+    make_record(&[str_id("action"), str_id("state")], vec![action_set, state_set])
+}
+
 /// The factor by which the number of expanded states grows between two periodic checks.
 pub const LNCHECK_GROWTH: usize = 4;
 
@@ -1689,11 +1876,34 @@ pub const LNCHECK_GROWTH: usize = 4;
 /// (a violation, or an error in evaluating a temporal formula).
 pub(crate) fn periodic(ck: &mut Checker, events: &mut dyn Events) -> Option<CheckResult> {
     let n = ck.head;
-    ck.live_next = n.saturating_mul(LNCHECK_GROWTH).max(n.saturating_add(1));
+    // When `TLCExt!Trace` is used, publish the predecessor trace for state `n` before expanding it,
+    // and only run periodic liveness checking when the real periodic liveness schedule is due.
+    let tracker_action = TRACE_TRACKER.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let state = borrow.as_mut()?;
+        let steps = ck.trace_to(n);
+        let prefix: Vec<Value> = steps.iter().map(|st| crate::stdlib::state_to_record(&state.var_names, &st.state)).collect();
+        crate::stdlib::set_trace_prefix(ck.state_at(n), prefix);
+        let run_live = n >= state.real_live_next;
+        if run_live {
+            state.real_live_next = n.saturating_mul(LNCHECK_GROWTH).max(n.saturating_add(1));
+        }
+        Some(run_live)
+    });
+    if let Some(run_live) = tracker_action {
+        ck.live_next = n.saturating_add(1);
+        if !run_live {
+            return None;
+        }
+    } else {
+        ck.live_next = n.saturating_mul(LNCHECK_GROWTH).max(n.saturating_add(1));
+    }
     let mut live = match ck.live.take() {
         Some(l) => l,
         None => {
-            ck.live_next = usize::MAX;
+            if tracker_action.is_none() {
+                ck.live_next = usize::MAX;
+            }
             return None;
         }
     };
@@ -1713,10 +1923,12 @@ pub(crate) fn periodic(ck: &mut Checker, events: &mut dyn Events) -> Option<Chec
 
 /// Run safety checking, then (if there are temporal properties) liveness checking, then POSTCONDITIONs.
 pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Events) -> (CheckResult, Checker<'a>) {
+    let uses_trace = model_uses_trace(model);
     let need_live = !model.live_props.is_empty();
-    let record = opts.record_graph || need_live;
+    let record = opts.record_graph || need_live || uses_trace;
     let lncheck = opts.lncheck;
-    let mut checker = Checker::new(model, CheckOptions { check_deadlock: opts.check_deadlock, record_graph: record, lncheck, par: opts.par, store: opts.store });
+    let par = if uses_trace { None } else { opts.par };
+    let mut checker = Checker::new(model, CheckOptions { check_deadlock: opts.check_deadlock, record_graph: record, lncheck, par, store: opts.store });
     if need_live && (model.view.is_some() || model.symmetry.is_some()) {
         checker.succ_state = Some(vec![]);
     }
@@ -1734,11 +1946,23 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
             events.liveness("branches", branches, checker.depth, checker.generated, checker.state_count() as u64);
         }
     }
+    let mut real_live_next = usize::MAX;
     if let (LnCheck::Periodic { first }, true) = (lncheck, branches > 0) {
         checker.live = prepared.take();
-        checker.live_next = first.max(1);
+        real_live_next = first.max(1);
+        checker.live_next = real_live_next;
     }
-    let mut result = checker.run(events);
+    let mut result = {
+        let _trace_prefix_guard = crate::stdlib::TracePrefixGuard::enter();
+        let _trace_tracker_guard = if uses_trace {
+            checker.live_next = 0;
+            let var_names: Vec<Name> = model.vars.iter().map(|v| v.name).collect();
+            Some(TraceTrackerGuard::enter(TraceTrackerState { real_live_next, var_names }))
+        } else {
+            None
+        };
+        checker.run(events)
+    };
     checker.live_next = usize::MAX;
     checker.onfly = None;
     if let Some(p) = checker.live.take() {
@@ -1759,9 +1983,14 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
             }
         }
     }
-    if result.status == "ok" {
-        if let Some(r) = check_postconditions(model, &checker) {
-            result = r;
+    if !model.postconditions.is_empty() {
+        if result.status == "ok" {
+            if let Some(r) = check_postconditions_with(model, &checker, None) {
+                result = r;
+            }
+        } else if result.status != "assumption" {
+            let ce = build_counterexample(model, &result);
+            let _ = check_postconditions_with(model, &checker, Some(ce));
         }
     }
     result.live_branches = branches;
@@ -1771,6 +2000,13 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
 /// Evaluates the POSTCONDITIONs after a run without errors; returns the error result of the first
 /// one that does not hold.
 pub fn check_postconditions(model: &Model, checker: &Checker) -> Option<CheckResult> {
+    check_postconditions_with(model, checker, None)
+}
+
+/// Evaluates the POSTCONDITIONs with an optional `TLCExt!CounterExample` bound; returns the error
+/// result of the first postcondition that does not hold.
+pub fn check_postconditions_with(model: &Model, checker: &Checker, counterexample: Option<Value>) -> Option<CheckResult> {
+    let _ce_guard = crate::stdlib::set_counterexample(counterexample);
     let ev = model.ev;
     for pc in &model.postconditions {
         let at = format!("{} at {}", pc.pred.name, loc_str(&pc.loc, &pc.module));

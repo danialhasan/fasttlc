@@ -1,6 +1,35 @@
 //! Everything the checker needs from its environment. The core never touches the file system, the
 //! clock or processes directly, so the same code runs natively and as WebAssembly.
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static JSON_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables JSON output mode. When enabled, specification output (`Print` / `PrintT`)
+/// is routed via `Host::eprint` (stderr in `NativeHost`) so machine-readable JSON on stdout is
+/// never corrupted.
+pub fn set_json_mode(on: bool) {
+    JSON_MODE.store(on, Ordering::Relaxed);
+}
+
+/// Returns whether JSON output mode is currently enabled.
+pub fn is_json_mode() -> bool {
+    JSON_MODE.load(Ordering::Relaxed)
+}
+
+/// RAII guard that activates a JSON output mode setting and restores the previous state on drop.
+pub struct JsonModeGuard(bool);
+impl JsonModeGuard {
+    pub fn enter(on: bool) -> Self {
+        let prev = JSON_MODE.swap(on, Ordering::Relaxed);
+        JsonModeGuard(prev)
+    }
+}
+impl Drop for JsonModeGuard {
+    fn drop(&mut self) {
+        JSON_MODE.store(self.0, Ordering::Relaxed);
+    }
+}
 
 pub trait Host {
     fn read_file(&self, path: &str) -> Result<Vec<u8>, String>;
@@ -12,6 +41,17 @@ pub trait Host {
     fn exec(&self, command: &[String], env: Option<&[(String, String)]>) -> Result<(i32, String, String), String>;
     /// Writes text to standard output (no newline is added).
     fn print(&self, s: &str);
+    /// Writes diagnostic or redirected output to standard error (no newline is added).
+    fn eprint(&self, _s: &str) {}
+    /// Writes specification output (`Print` / `PrintT`). Routes to `eprint` when JSON mode is
+    /// enabled so stdout JSON is never corrupted, and to `print` otherwise.
+    fn print_spec(&self, s: &str) {
+        if is_json_mode() {
+            self.eprint(s);
+        } else {
+            self.print(s);
+        }
+    }
     /// Milliseconds since the Unix epoch.
     fn now_ms(&self) -> f64;
     /// Current working directory (absolute), used to resolve relative spec paths.
@@ -118,6 +158,12 @@ impl Host for NativeHost {
         use std::io::Write;
         let out = std::io::stdout();
         let mut l = out.lock();
+        let _ = l.write_all(s.as_bytes());
+    }
+    fn eprint(&self, s: &str) {
+        use std::io::Write;
+        let err = std::io::stderr();
+        let mut l = err.lock();
         let _ = l.write_all(s.as_bytes());
     }
     fn cwd(&self) -> String {
