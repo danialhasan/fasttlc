@@ -5200,14 +5200,14 @@ Next == x' = x
             assert_eq!(rc, *want, "case {name}: expected rc={want}, got rc={rc}:\n{out}");
         }
 
-        // Verify default mode still permits shadowed LET without leaking strict flag
+        // F-45: binder/LET shadowing is now rejected in default mode too (matching Java SANY)
         let (rc_def, out_def) = run_with_args(
-            "DefaultShadowOk",
-            "---- MODULE DefaultShadowOk ----\nVARIABLE x\nInv == LET x == 0 IN x = 0\nInit == x = 0\nNext == x' = x\n====\n",
+            "DefaultShadowReject",
+            "---- MODULE DefaultShadowReject ----\nVARIABLE x\nInv == LET x == 0 IN x = 0\nInit == x = 0\nNext == x' = x\n====\n",
             "INIT Init\nNEXT Next\nINVARIANT Inv\n",
             &[],
         );
-        assert_eq!(rc_def, 0, "default mode must remain unaffected:\n{out_def}");
+        assert_eq!(rc_def, 150, "default mode must also reject shadowed LET (F-45):\n{out_def}");
     }
 
     #[test]

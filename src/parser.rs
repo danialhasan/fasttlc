@@ -360,10 +360,15 @@ impl Parser {
                     nm = Some(name(&self.next()?.v));
                     self.next()?;
                 }
-                let e = if self.iskw("ASSUME") { self.parse_assume_prove()? } else { self.parse_expr()? };
+                let (e, ap) = if self.iskw("ASSUME") {
+                    let (node, body) = self.parse_assume_prove()?;
+                    (node, Some(body))
+                } else {
+                    (self.parse_expr()?, None)
+                };
                 let loc = [t.line, t.col, self.last.line, self.last.ec];
-                self.parse_proof_opt()?;
-                return Ok(Some(Unit::Theorem { name: nm, e, loc }));
+                let proof = self.parse_proof_opt()?;
+                return Ok(Some(Unit::Theorem { name: nm, e, ap, proof, loc }));
             }
         }
         Ok(Some(match self.parse_def()? {
@@ -495,42 +500,53 @@ impl Parser {
         Ok(LetDef::Def(DefNode { name: name(&nm), params, body, local: false, loc: [t.line, t.col, self.last.line, self.last.ec], closed: Cell::new(-1), cval: Default::default() }))
     }
 
-    // ---------- proofs (parsed and discarded) ----------
-    fn parse_assume_prove(&mut self) -> R<Node> {
+    // ---------- proofs ----------
+    fn parse_assume_prove(&mut self) -> R<(Node, AssumeProveBody)> {
         let t = self.expect_kw("ASSUME")?;
+        let mut items = vec![];
         loop {
             if self.iskw("ASSUME") {
-                self.parse_assume_prove()?;
+                let (_, nested) = self.parse_assume_prove()?;
+                items.push(AssumeProveItem::Nested(nested));
             } else if self.iskw("NEW") || self.iskw("CONSTANT") || self.iskw("VARIABLE") || self.iskw("STATE") || self.iskw("ACTION") || self.iskw("TEMPORAL") {
+                let nt = self.peek().clone();
                 self.eat_kw("NEW")?;
-                let lvl = self.peek().clone();
-                if lvl.t == T::Kw && matches!(&*lvl.v, "CONSTANT" | "VARIABLE" | "STATE" | "ACTION" | "TEMPORAL") {
+                let lvl_tok = self.peek().clone();
+                let mut level: i8 = 0;
+                if lvl_tok.t == T::Kw && matches!(&*lvl_tok.v, "CONSTANT" | "VARIABLE" | "STATE" | "ACTION" | "TEMPORAL") {
                     self.next()?;
+                    level = match &*lvl_tok.v {
+                        "VARIABLE" | "STATE" => 1,
+                        "ACTION" => 2,
+                        "TEMPORAL" => 3,
+                        _ => 0,
+                    };
                 }
-                self.parse_op_decl()?;
-                if self.eat_op("\\in")? {
-                    self.parse_expr()?;
-                }
+                let param = self.parse_op_decl()?;
+                let set = if self.eat_op("\\in")? { Some(self.parse_expr()?) } else { None };
+                let loc = [nt.line, nt.col, self.last.line, self.last.ec];
+                items.push(AssumeProveItem::New { param, set, level, loc });
             } else {
-                self.parse_expr()?;
+                items.push(AssumeProveItem::Expr(self.parse_expr()?));
             }
             if !self.eat_op(",")? {
                 break;
             }
         }
         self.expect_kw("PROVE")?;
-        self.parse_expr()?;
-        Ok(self.mk_t(&t, E::AssumeProve))
+        let prove = Box::new(self.parse_expr()?);
+        Ok((self.mk_t(&t, E::AssumeProve), AssumeProveBody { items, prove }))
     }
 
-    fn parse_use_body(&mut self) -> R<()> {
+    fn parse_use_body(&mut self) -> R<ProofRefs> {
+        let mut refs = ProofRefs::default();
         self.eat_kw("ONLY")?;
         if !(self.iskw("DEF") || self.iskw("DEFS")) {
             loop {
                 if self.eat_kw("MODULE")? {
                     self.expect_id()?;
                 } else {
-                    self.parse_expr()?;
+                    refs.exprs.push(self.parse_expr()?);
                 }
                 if !self.eat_op(",")? {
                     break;
@@ -545,17 +561,17 @@ impl Parser {
                 } else if self.peek().t == T::Op && &*self.peek().v != "(" {
                     self.next()?;
                 } else {
-                    self.parse_op_arg()?;
+                    refs.defs.push(self.parse_op_arg()?);
                 }
                 if !self.eat_op(",")? {
                     break;
                 }
             }
         }
-        Ok(())
+        Ok(refs)
     }
 
-    fn parse_proof_opt(&mut self) -> R<()> {
+    fn parse_proof_opt(&mut self) -> R<ProofRefs> {
         let t = self.peek().clone();
         if t.t == T::Kw {
             match &*t.v {
@@ -565,7 +581,7 @@ impl Parser {
                 }
                 "OBVIOUS" | "OMITTED" => {
                     self.next()?;
-                    return Ok(());
+                    return Ok(ProofRefs::default());
                 }
                 "BY" => {
                     self.next()?;
@@ -577,7 +593,7 @@ impl Parser {
         if t.t == T::Step {
             self.parse_steps()?;
         }
-        Ok(())
+        Ok(ProofRefs::default())
     }
 
     fn parse_steps(&mut self) -> R<()> {
@@ -591,7 +607,8 @@ impl Parser {
                 match &*k.v {
                     "QED" => {
                         self.next()?;
-                        return self.parse_proof_opt();
+                        let _ = self.parse_proof_opt()?;
+                        return Ok(());
                     }
                     "USE" | "HIDE" => {
                         self.next()?;
@@ -1234,6 +1251,9 @@ impl Parser {
                 let mut other = None;
                 loop {
                     if self.eat_kw("OTHER")? {
+                        if arms.is_empty() {
+                            return self.fail("CASE requires at least one guarded arm before OTHER");
+                        }
                         self.expect_op("->")?;
                         other = Some(Box::new(self.parse_expr()?));
                         break; // OTHER is always the last arm; a following [] belongs to an enclosing CASE
@@ -1270,7 +1290,7 @@ impl Parser {
                     }
                     defs.push(self.parse_def()?);
                 }
-                if self.strict_sany && defs.is_empty() && recs.is_empty() {
+                if defs.is_empty() && recs.is_empty() {
                     return self.fail("Expected at least one definition in LET");
                 }
                 self.js.pop();
