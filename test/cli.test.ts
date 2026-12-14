@@ -14,10 +14,10 @@ test('an unknown option is an error', () => {
   assert.equal(r.status, 1);
   assert.match(r.stdout, /^Error: Error: unrecognized option: -bogus\n/);
 });
-test('-continue is reported as unsupported', () => {
+test('-continue is rejected as unsupported', () => {
   const r = run('-continue');
-  assert.equal(r.status, 12);
-  assert.match(r.stdout, /^Warning: the option -continue is not supported by everystate: the check stops at the first violation\.\n/);
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /the option -continue is not supported by fasttlc/);
 });
 test("TLC and Java options without an effect on the result are accepted silently", () => {
   const r = run('-cleanup', '-metadir', 'x', '-fp', '3', '-Dfoo=bar', '-XX:+UseParallelGC', '-terse', '-nowarning', '-noTE', '-note', '-noTEBin', '-noGenerateSpecTEBin');
@@ -115,7 +115,7 @@ test('TLCGet("level") in an ALIAS is the position of the state in the trace', as
 test('the java stand-in answers -version', () => {
   const [short, long] = ['-version', '--version'].map(v => spawnSync(bin, ['java', v], { encoding: 'utf8' }));
   assert.deepEqual([short.status, long.status], [0, 0]);
-  assert.match(short.stderr, /^openjdk version "21" \(everystate \d+\.\d+\.\d+ standing in for java\)\n$/);
+  assert.match(short.stderr, /^openjdk version "21" \((everystate|fasttlc) \d+\.\d+\.\d+ standing in for java\)\n$/);
   assert.equal(long.stdout, short.stderr);
 });
 

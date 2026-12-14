@@ -124,12 +124,14 @@ test('-lncheck: off checks nothing, any other word is the default, a missing val
   assert.match(off.stdout, /Model checking completed. No error has been found./);
   assert.deepEqual(checks(off.stdout), []);
   assert.deepEqual(counts(off.stdout), { generated: 43, distinct: 18, queue: 0 });
-  for (const v of ['default', 'bogus', 'seq']) {
+  for (const v of ['default', 'seq']) {
     const r = run('LnShallow', small, ['-lncheck', v]);
     assert.equal(r.status, 13, v);
     assert.deepEqual(checks(r.stdout), ['complete 18'], v);
     assert.deepEqual(counts(r.stdout), { generated: 43, distinct: 18, queue: 0 }, v);
   }
+  const bogus = run('LnShallow', small, ['-lncheck', 'bogus']);
+  assert.equal(bogus.status, 1, 'bogus');
   // the word is not taken for the specification, and the specification not for the word
   const none = spawnSync(bin, ['LnShallow.tla', '-lncheck'], { encoding: 'utf8' });
   assert.equal(none.status, 1);
