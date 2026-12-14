@@ -33,7 +33,7 @@ fn is_section(s: &str) -> bool {
         s,
         "CONSTANT" | "CONSTANTS" | "INIT" | "NEXT" | "SPECIFICATION" | "INVARIANT" | "INVARIANTS" | "PROPERTY" | "PROPERTIES" | "CONSTRAINT"
             | "CONSTRAINTS" | "ACTION_CONSTRAINT" | "ACTION_CONSTRAINTS" | "SYMMETRY" | "VIEW" | "CHECK_DEADLOCK" | "ALIAS" | "POSTCONDITION"
-            | "POSTCONDITIONS" | "_POSSIBLE" | "_PERIODIC" | "_RL_REWARD" | "TYPE" | "TYPE_CONSTRAINT"
+            | "POSTCONDITIONS" | "_POSSIBLE" | "_PERIODIC" | "_RL_REWARD"
     )
 }
 
@@ -64,7 +64,7 @@ struct CTok {
     line: u32,
 }
 
-fn tokenize(src: &str) -> Vec<CTok> {
+fn tokenize(src: &str) -> R<Vec<CTok>> {
     let s: Vec<char> = src.chars().collect();
     let n = s.len();
     let at = |i: usize| -> char { if i < n { s[i] } else { '\0' } };
@@ -88,7 +88,8 @@ fn tokenize(src: &str) -> Vec<CTok> {
             continue;
         }
         if c == '(' && at(i + 1) == '*' {
-            let mut depth = 1;
+            let start_line = line;
+            let mut depth = 1usize;
             i += 2;
             while i < n && depth > 0 {
                 if s[i] == '\n' {
@@ -104,22 +105,50 @@ fn tokenize(src: &str) -> Vec<CTok> {
                     i += 1;
                 }
             }
+            if depth > 0 {
+                return err(
+                    "config",
+                    format!("TLC found an error in the configuration file at line {}\nUnterminated block comment starting at line {}.", line, start_line),
+                );
+            }
             continue;
         }
         if c == '"' {
+            let start_line = line;
             let mut j = i + 1;
             let mut st = String::new();
-            while j < n && s[j] != '"' {
-                if s[j] == '\\' {
+            let mut closed = false;
+            while j < n {
+                let ch = s[j];
+                if ch == '"' {
+                    closed = true;
                     j += 1;
+                    break;
                 }
-                if j < n {
-                    st.push(s[j]);
+                if ch == '\n' || ch == '\r' {
+                    return err(
+                        "config",
+                        format!("TLC found an error in the configuration file at line {}\nUnterminated string literal.", start_line),
+                    );
                 }
+                if ch == '\\' {
+                    // Matches Java TLC ModelConfig.parseValue (EC 5007): escape sequences are rejected in .cfg strings.
+                    return err(
+                        "config",
+                        format!("TLC found an error in the configuration file:\nescape sequences are not supported in strings at line {}.", start_line),
+                    );
+                }
+                st.push(ch);
                 j += 1;
             }
-            out.push(CTok { t: CT::Str, v: st, line });
-            i = j + 1;
+            if !closed {
+                return err(
+                    "config",
+                    format!("TLC found an error in the configuration file at line {}\nUnterminated string literal.", start_line),
+                );
+            }
+            out.push(CTok { t: CT::Str, v: st, line: start_line });
+            i = j;
             continue;
         }
         // /^-?\d+(?![A-Za-z_])/
@@ -185,7 +214,7 @@ fn tokenize(src: &str) -> Vec<CTok> {
         i += 1;
     }
     out.push(CTok { t: CT::Eof, v: "<EOF>".into(), line });
-    out
+    Ok(out)
 }
 
 struct P {
@@ -209,7 +238,15 @@ impl P {
         let (t, v) = (self.t().t, self.t().v.clone());
         self.p += 1;
         match t {
-            CT::Num => return Ok(Value::Int(v.parse().unwrap_or(0))),
+            CT::Num => {
+                return match v.parse::<i32>() {
+                    Ok(n) => Ok(Value::Int(n as i64)),
+                    Err(_) => {
+                        self.p -= 1;
+                        self.fail(format!("Integer constant '{}' is out of 32-bit signed integer range (-2147483648..=2147483647)", v))
+                    }
+                };
+            }
             CT::Str => return Ok(Value::Str(str_id(&v))),
             CT::Id => {
                 return Ok(match v.as_str() {
@@ -256,21 +293,42 @@ impl P {
         self.p += 1;
         Ok(v)
     }
-    fn module_opt(&mut self) -> Option<String> {
+    fn module_opt(&mut self) -> R<Option<String>> {
         if self.is_sym("[") {
             self.p += 1;
+            if self.t().t == CT::Eof || self.is_sym("]") {
+                return self.fail("Expected a module name inside '[...]'".into());
+            }
             let m = self.t().v.clone();
-            self.p += 2;
-            return Some(m);
+            self.p += 1;
+            if !self.is_sym("]") {
+                return self.fail(format!("Expected ']' after module name '{}' but found '{}'", m, self.t().v));
+            }
+            self.p += 1;
+            return Ok(Some(m));
         }
-        None
+        Ok(None)
     }
 }
 
+fn set_once<T>(slot: &mut Option<T>, val: T, kw: &'static str, line: u32, seen: &mut std::collections::HashMap<&'static str, u32>) -> R<()> {
+    if let Some(&prev_line) = seen.get(kw) {
+        return err(
+            "config",
+            format!("TLC found an error in the configuration file at line {}\nThe keyword {} appeared twice (first at line {}).", line, kw, prev_line),
+        );
+    }
+    seen.insert(kw, line);
+    *slot = Some(val);
+    Ok(())
+}
+
 pub fn parse_config(src: &str) -> R<Config> {
-    let mut p = P { toks: tokenize(src), p: 0 };
+    let mut p = P { toks: tokenize(src)?, p: 0 };
     let mut cfg = Config::default();
+    let mut seen_singletons: std::collections::HashMap<&'static str, u32> = std::collections::HashMap::new();
     while p.t().t != CT::Eof {
+        let kw_line = p.t().line;
         let kw = p.t().v.clone();
         if !p.is_sec() {
             return p.fail(format!("Unexpected token '{}'; expected a configuration keyword", kw));
@@ -300,12 +358,15 @@ pub fn parse_config(src: &str) -> R<Config> {
                     }
                     if p.is_sym("=") {
                         p.p += 1;
-                        let module = p.module_opt();
+                        let module = p.module_opt()?;
                         let value = p.parse_value()?;
                         cfg.constants.push(ConstDef { name, value: Some(value), subst: None, module, args });
                     } else if p.is_sym("<-") {
                         p.p += 1;
-                        let module = p.module_opt();
+                        let module = p.module_opt()?;
+                        if p.t().t == CT::Eof || p.is_sec() {
+                            return p.fail(format!("Expected a replacement name after '<-' for constant {}", name));
+                        }
                         let subst = p.t().v.clone();
                         p.p += 1;
                         cfg.constants.push(ConstDef { name, value: None, subst: Some(subst), module, args: None });
@@ -314,23 +375,66 @@ pub fn parse_config(src: &str) -> R<Config> {
                     }
                 }
             }
-            "INIT" => cfg.init = Some(p.one("INIT")?),
-            "NEXT" => cfg.next = Some(p.one("NEXT")?),
-            "SPECIFICATION" => cfg.spec = Some(p.one("SPECIFICATION")?),
+            "INIT" => {
+                let v = p.one("INIT")?;
+                set_once(&mut cfg.init, v, "INIT", kw_line, &mut seen_singletons)?;
+            }
+            "NEXT" => {
+                let v = p.one("NEXT")?;
+                set_once(&mut cfg.next, v, "NEXT", kw_line, &mut seen_singletons)?;
+            }
+            "SPECIFICATION" => {
+                let v = p.one("SPECIFICATION")?;
+                set_once(&mut cfg.spec, v, "SPECIFICATION", kw_line, &mut seen_singletons)?;
+            }
             "INVARIANT" | "INVARIANTS" => p.names(&mut cfg.invariants),
             "PROPERTY" | "PROPERTIES" => p.names(&mut cfg.properties),
             "CONSTRAINT" | "CONSTRAINTS" => p.names(&mut cfg.constraints),
             "ACTION_CONSTRAINT" | "ACTION_CONSTRAINTS" => p.names(&mut cfg.action_constraints),
-            "SYMMETRY" => cfg.symmetry = Some(p.one("SYMMETRY")?),
-            "VIEW" => cfg.view = Some(p.one("VIEW")?),
-            "ALIAS" => cfg.alias = Some(p.one("ALIAS")?),
+            "SYMMETRY" => {
+                let v = p.one("SYMMETRY")?;
+                set_once(&mut cfg.symmetry, v, "SYMMETRY", kw_line, &mut seen_singletons)?;
+            }
+            "VIEW" => {
+                let v = p.one("VIEW")?;
+                set_once(&mut cfg.view, v, "VIEW", kw_line, &mut seen_singletons)?;
+            }
+            "ALIAS" => {
+                let v = p.one("ALIAS")?;
+                set_once(&mut cfg.alias, v, "ALIAS", kw_line, &mut seen_singletons)?;
+            }
             "POSTCONDITION" | "POSTCONDITIONS" => p.names(&mut cfg.postconditions),
             "_POSSIBLE" => p.names(&mut cfg.possible),
             "CHECK_DEADLOCK" => {
-                let v = p.one("CHECK_DEADLOCK")?;
-                cfg.check_deadlock = Some(v == "TRUE");
+                let tok = p.t();
+                if tok.t == CT::Eof {
+                    return err(
+                        "config",
+                        format!("TLC found an error in the configuration file at line {}\nExpected TRUE or FALSE after CHECK_DEADLOCK.", kw_line),
+                    );
+                }
+                let val = match (tok.t, tok.v.as_str()) {
+                    (CT::Id, "TRUE") => true,
+                    (CT::Id, "FALSE") => false,
+                    _ => {
+                        return p.fail(format!("It was expecting TRUE or FALSE after CHECK_DEADLOCK, but found '{}'.", tok.v));
+                    }
+                };
+                p.p += 1;
+                set_once(&mut cfg.check_deadlock, val, "CHECK_DEADLOCK", kw_line, &mut seen_singletons)?;
             }
-            _ => p.names(&mut vec![]),
+            "_PERIODIC" | "_RL_REWARD" => {
+                return err(
+                    "config",
+                    format!("TLC found an error in the configuration file at line {}\nConfiguration directive '{}' is not supported by fasttlc.", kw_line, kw),
+                );
+            }
+            _ => {
+                return err(
+                    "config",
+                    format!("TLC found an error in the configuration file at line {}\nUnexpected configuration keyword '{}'.", kw_line, kw),
+                );
+            }
         }
     }
     Ok(cfg)

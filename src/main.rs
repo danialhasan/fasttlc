@@ -30,6 +30,7 @@ fn main() {
             let code = if java { fasttlc::cli::run_java_shim(&argv, host) } else { fasttlc::cli::run_cli(&argv, host, &[]) };
             use std::io::Write;
             let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
             // skip destructors: the state store is torn down by the OS
             std::process::exit(code);
         })
