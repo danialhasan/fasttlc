@@ -38,8 +38,8 @@ pub enum Json {
     Bool(bool),
     /// A number with an integral value that fits in 64 bits.
     Int(i64),
-    /// Any other number (it matches no TLA+ value).
-    Num(f64),
+    /// Any other RFC-8259 number, retaining the exact validated JSON lexeme (matches no TLA+ value).
+    Num(String),
     Str(String),
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
@@ -51,7 +51,7 @@ impl Json {
             Json::Null => o.push_str("null"),
             Json::Bool(b) => o.push_str(if *b { "true" } else { "false" }),
             Json::Int(i) => o.push_str(&i.to_string()),
-            Json::Num(n) => o.push_str(&if n.is_finite() { format!("{}", n) } else { "null".to_string() }),
+            Json::Num(raw) => o.push_str(raw),
             Json::Str(s) => json_str(s, o),
             Json::Arr(a) => {
                 o.push('[');
@@ -509,10 +509,7 @@ impl<'a> JsonParser<'a> {
         if let Some(i) = num.to_exact_i64() {
             return Ok(Json::Int(i));
         }
-        match num.raw.parse::<f64>() {
-            Ok(f) => Ok(Json::Num(f)),
-            Err(_) => self.fail("invalid JSON number"),
-        }
+        Ok(Json::Num(num.raw.to_string()))
     }
     fn string(&mut self) -> Result<String, JsonError> {
         decode_json_string(self.b, &mut self.pos).map_err(|m| JsonError { message: m.to_string(), line: self.line })
@@ -982,6 +979,7 @@ impl Report {
             "limit" => EXIT_LIMIT,
             "invariant" => 12,
             "assumption" => 10,
+            "error" => 75,
             _ => 255,
         }
     }
@@ -1010,6 +1008,22 @@ enum Zero {
 struct Advance {
     next: Vec<u32>,
     over_limit: bool,
+    /// First violating node matching `oi` found directly during safe-only exploration (diagnostic only).
+    first_violated: Option<u32>,
+    /// Distinct violating states matching `oi`, grouped by invariant name (for partial-violation notes).
+    violated_counts: Vec<(String, usize)>,
+    /// Total distinct violating states matching `oi`.
+    violated_total: usize,
+    /// True if any violating state (matching or hidden intermediate) was pruned during this advance.
+    pruned_violation: bool,
+}
+
+fn bump_violated(counts: &mut Vec<(String, usize)>, name: &str) {
+    if let Some((_, c)) = counts.iter_mut().find(|(n, _)| n == name) {
+        *c += 1;
+    } else {
+        counts.push((name.to_string(), 1));
+    }
 }
 
 fn same_state(a: &StateRef, b: &StateRef, n: usize) -> bool {
@@ -1140,7 +1154,11 @@ impl<'a> Engine<'a> {
 
     /// The states matching observation `oi` that are reachable from `frontier`: by no step (`zero`), or by
     /// up to `steps` unobserved steps followed by one step of the observed action.
-    fn advance(&mut self, frontier: &[u32], oi: usize, zero: Zero, steps: Option<u32>, check_invs: bool) -> R<Advance> {
+    ///
+    /// When `safe_only` is true, invariant-violating histories are pruned immediately: they are never
+    /// inserted into `next`, never expanded in hidden BFS, and never charged against `-limit`. Only the
+    /// first direct violation (for diagnostic reporting) and deduplicated counts (for notes) are kept.
+    fn advance(&mut self, frontier: &[u32], oi: usize, zero: Zero, steps: Option<u32>, check_invs: bool, safe_only: bool) -> R<Advance> {
         let n = self.nvars();
         let obs_line = self.obs[oi].line;
         let mask = self.action_mask(oi);
@@ -1151,20 +1169,26 @@ impl<'a> Engine<'a> {
         let mut matched_viol = StateSet::default();
         let mut visited_safe = StateSet::default();
         let mut visited_viol = StateSet::default();
-        // Distinct states created during this advance step (each state counted at most once).
+        // Distinct states created during this advance step (each state counted at most once, including stutter).
         let mut counted = StateSet::default();
         let mut created = 0usize;
+        let mut first_violated: Option<u32> = None;
+        let mut violated_counts: Vec<(String, usize)> = vec![];
+        let mut violated_total = 0usize;
+        let mut pruned_violation = false;
 
-        // Expand safe frontier nodes before violated ones so safe paths win ties naturally.
+        // Expand safe frontier nodes before violated ones (and exclude violated nodes entirely in safe_only mode).
         let mut ordered_frontier: Vec<u32> = Vec::with_capacity(frontier.len());
         for &f in frontier {
             if self.nodes[f as usize].violated.is_none() {
                 ordered_frontier.push(f);
             }
         }
-        for &f in frontier {
-            if self.nodes[f as usize].violated.is_some() {
-                ordered_frontier.push(f);
+        if !safe_only {
+            for &f in frontier {
+                if self.nodes[f as usize].violated.is_some() {
+                    ordered_frontier.push(f);
+                }
             }
         }
 
@@ -1178,15 +1202,38 @@ impl<'a> Engine<'a> {
                         if check_invs {
                             self.ensure_node_invariants(f, obs_line)?;
                         }
-                        let is_safe = self.nodes[f as usize].violated.is_none();
-                        let accepted = if is_safe {
-                            matched_safe.insert(h, s.clone(), n)
-                        } else {
-                            !matched_safe.contains(h, &s, n) && matched_viol.insert(h, s.clone(), n)
-                        };
-                        if accepted {
+                        let viol = self.nodes[f as usize].violated.clone();
+                        if viol.is_none() {
+                            if matched_safe.insert(h, s.clone(), n) {
+                                if counted.insert(h, s.clone(), n) {
+                                    created += 1;
+                                }
+                                self.nodes[f as usize].obs = oi as u32;
+                                next.push(f);
+                                if created > self.opts.limit {
+                                    return Ok(Advance { next, over_limit: true, first_violated, violated_counts, violated_total, pruned_violation });
+                                }
+                            }
+                        } else if safe_only {
+                            pruned_violation = true;
+                            if !matched_safe.contains(h, &s, n) && matched_viol.insert(h, s.clone(), n) {
+                                let (vname, _) = viol.as_ref().unwrap();
+                                bump_violated(&mut violated_counts, vname);
+                                violated_total += 1;
+                                if first_violated.is_none() {
+                                    self.nodes[f as usize].obs = oi as u32;
+                                    first_violated = Some(f);
+                                }
+                            }
+                        } else if !matched_safe.contains(h, &s, n) && matched_viol.insert(h, s.clone(), n) {
+                            if counted.insert(h, s.clone(), n) {
+                                created += 1;
+                            }
                             self.nodes[f as usize].obs = oi as u32;
                             next.push(f);
+                            if created > self.opts.limit {
+                                return Ok(Advance { next, over_limit: true, first_violated, violated_counts, violated_total, pruned_violation });
+                            }
                         }
                     }
                 }
@@ -1197,35 +1244,64 @@ impl<'a> Engine<'a> {
                         }
                         let viol = self.nodes[f as usize].violated.clone();
                         let inv_checked = self.nodes[f as usize].inv_checked;
-                        let is_safe = viol.is_none();
-                        let accepted = if is_safe {
-                            matched_safe.insert(h, s.clone(), n)
-                        } else {
-                            !matched_safe.contains(h, &s, n) && matched_viol.insert(h, s.clone(), n)
-                        };
-                        if accepted {
+                        if viol.is_none() {
+                            if matched_safe.insert(h, s.clone(), n) {
+                                if counted.insert(h, s.clone(), n) {
+                                    created += 1;
+                                }
+                                next.push(self.nodes.len() as u32);
+                                self.nodes.push(Node { state: s.clone(), parent: f, action: ACT_STUTTER, obs: oi as u32, violated: None, inv_checked });
+                                if created > self.opts.limit {
+                                    return Ok(Advance { next, over_limit: true, first_violated, violated_counts, violated_total, pruned_violation });
+                                }
+                            }
+                        } else if safe_only {
+                            pruned_violation = true;
+                            if !matched_safe.contains(h, &s, n) && matched_viol.insert(h, s.clone(), n) {
+                                let (vname, _) = viol.as_ref().unwrap();
+                                bump_violated(&mut violated_counts, vname);
+                                violated_total += 1;
+                                if first_violated.is_none() {
+                                    let id = self.nodes.len() as u32;
+                                    self.nodes.push(Node { state: s.clone(), parent: f, action: ACT_STUTTER, obs: oi as u32, violated: viol, inv_checked });
+                                    first_violated = Some(id);
+                                }
+                            }
+                        } else if !matched_safe.contains(h, &s, n) && matched_viol.insert(h, s.clone(), n) {
+                            if counted.insert(h, s.clone(), n) {
+                                created += 1;
+                            }
                             next.push(self.nodes.len() as u32);
                             self.nodes.push(Node { state: s.clone(), parent: f, action: ACT_STUTTER, obs: oi as u32, violated: viol, inv_checked });
+                            if created > self.opts.limit {
+                                return Ok(Advance { next, over_limit: true, first_violated, violated_counts, violated_total, pruned_violation });
+                            }
                         }
                     }
                 }
             }
             if self.nodes[f as usize].violated.is_none() {
                 visited_safe.insert(h, s, n);
-            } else if !visited_safe.contains(h, &s, n) {
+            } else if !safe_only && !visited_safe.contains(h, &s, n) {
                 visited_viol.insert(h, s, n);
             }
         }
         let hidden = match steps {
             Some(h) => h,
-            None => return Ok(Advance { next, over_limit: false }),
+            None => return Ok(Advance { next, over_limit: false, first_violated, violated_counts, violated_total, pruned_violation }),
         };
-        let mut level: Vec<u32> = ordered_frontier;
+        let mut level: Vec<u32> = if safe_only {
+            ordered_frontier.into_iter().filter(|&f| self.nodes[f as usize].violated.is_none()).collect()
+        } else {
+            ordered_frontier
+        };
         let mut succs: Vec<StateRef> = vec![];
         let mut acts: Vec<u32> = vec![];
         for depth in 0..=hidden {
-            // Keep safe nodes ahead of violated nodes at every BFS depth.
-            level.sort_by_key(|&id| self.nodes[id as usize].violated.is_some());
+            if !safe_only {
+                // Keep safe nodes ahead of violated nodes at every BFS depth.
+                level.sort_by_key(|&id| self.nodes[id as usize].violated.is_some());
+            }
             let mut new_level: Vec<u32> = vec![];
             for &f in &level {
                 let s = self.nodes[f as usize].state.clone();
@@ -1245,8 +1321,12 @@ impl<'a> Engine<'a> {
                     }
                     let parent_viol = self.nodes[f as usize].violated.clone();
                     let parent_safe = parent_viol.is_none();
-                    let want_match = can_match && !matched_safe.contains(h, t, n) && (parent_safe || !matched_viol.contains(h, t, n));
-                    let want_hidden = can_hidden && !visited_safe.contains(h, t, n) && (parent_safe || !visited_viol.contains(h, t, n));
+                    if safe_only && !parent_safe {
+                        pruned_violation = true;
+                        break;
+                    }
+                    let want_match = can_match && !matched_safe.contains(h, t, n) && ((parent_safe && !safe_only) || !matched_viol.contains(h, t, n));
+                    let want_hidden = can_hidden && !visited_safe.contains(h, t, n) && ((parent_safe && !safe_only) || !visited_viol.contains(h, t, n));
                     if !want_match && !want_hidden {
                         continue;
                     }
@@ -1267,6 +1347,23 @@ impl<'a> Engine<'a> {
                         (None, false)
                     };
                     let child_safe = child_viol.is_none();
+                    if safe_only && !child_safe {
+                        pruned_violation = true;
+                        if can_hidden {
+                            visited_viol.insert(h, t.clone(), n);
+                        }
+                        if want_match && !matched_safe.contains(h, t, n) && matched_viol.insert(h, t.clone(), n) {
+                            let (vname, _) = child_viol.as_ref().unwrap();
+                            bump_violated(&mut violated_counts, vname);
+                            violated_total += 1;
+                            if first_violated.is_none() {
+                                let id = self.nodes.len() as u32;
+                                self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: oi as u32, violated: child_viol, inv_checked });
+                                first_violated = Some(id);
+                            }
+                        }
+                        continue;
+                    }
                     let do_match = want_match
                         && if child_safe {
                             matched_safe.insert(h, t.clone(), n)
@@ -1294,7 +1391,7 @@ impl<'a> Engine<'a> {
                         self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: NONE, violated: child_viol, inv_checked });
                     }
                     if created > self.opts.limit {
-                        return Ok(Advance { next, over_limit: true });
+                        return Ok(Advance { next, over_limit: true, first_violated, violated_counts, violated_total, pruned_violation });
                     }
                 }
             }
@@ -1303,7 +1400,7 @@ impl<'a> Engine<'a> {
             }
             level = new_level;
         }
-        Ok(Advance { next, over_limit: false })
+        Ok(Advance { next, over_limit: false, first_violated, violated_counts, violated_total, pruned_violation })
     }
 
     fn behavior_to(&self, node: u32) -> Vec<BehaviorStep> {
@@ -1475,7 +1572,7 @@ impl<'a> Engine<'a> {
         for extra in 1..=3u32 {
             let h = self.opts.hidden + extra;
             let steps = if first_state { Some(h - 1) } else { Some(h) };
-            let found = matches!(self.advance(frontier, oi, Zero::No, steps, false), Ok(a) if !a.next.is_empty());
+            let found = matches!(self.advance(frontier, oi, Zero::No, steps, false, false), Ok(a) if !a.next.is_empty());
             self.nodes.truncate(keep);
             if found {
                 rep.hints.push(format!(
@@ -1532,6 +1629,85 @@ pub fn check_trace(model: &Model, trace: &str, opts: &ConformOptions) -> Report 
     rep
 }
 
+enum ViolatedProbe {
+    Found(Report),
+    Limit(Report),
+    None,
+}
+
+/// Diagnostic-only fallback invoked strictly when the safe-only frontier becomes empty AND at least
+/// one violating state had been pruned earlier (or along a hidden step). Replays `obs[0..=upto_oi]`
+/// without invariant pruning to distinguish a behaviour that violates an invariant (exit 12) from a
+/// genuine trace mismatch (exit 20).
+fn probe_violated_history(eng: &mut Engine, init_states: &[StateRef], upto_oi: usize, notes: &[String]) -> R<ViolatedProbe> {
+    let saved_nodes = eng.nodes.len();
+    let saved_cut = eng.cut;
+    let saved_cut_name = eng.cut_name.clone();
+    let mut vfrontier: Vec<u32> = Vec::with_capacity(init_states.len());
+    for s in init_states {
+        vfrontier.push(eng.nodes.len() as u32);
+        eng.nodes.push(Node { state: s.clone(), parent: NONE, action: ACT_INIT, obs: NONE, violated: None, inv_checked: false });
+    }
+    let mut vlast: Option<(usize, usize, usize)> = None;
+    for vj in 0..=upto_oi {
+        let (vindex, vline) = (eng.obs[vj].index, eng.obs[vj].line);
+        let plain = eng.obs[vj].action.is_none();
+        let (zero, steps) = if vj == 0 && plain {
+            (Zero::Tag, eng.opts.hidden.checked_sub(1))
+        } else {
+            (if eng.opts.stutter && plain { Zero::Stutter } else { Zero::No }, Some(eng.opts.hidden))
+        };
+        eng.cut = 0;
+        let vadv = eng.advance(&vfrontier, vj, zero, steps, true, false)?;
+        if vadv.over_limit {
+            let mut r = Report::new(
+                "limit",
+                format!("More than {} spec states are consistent with the trace at line {}; the check was stopped without a verdict.", eng.opts.limit, vline),
+            );
+            r.failed = Some((vindex, vline, eng.obs[vj].json(eng.model)));
+            r.last_matched = vlast;
+            r.matched = vj;
+            r.hints.push(
+                "Narrow the candidates: log more variables, name the action in each observation, or use a smaller -hidden. Or raise the limit with -limit N.".into(),
+            );
+            eng.nodes.truncate(saved_nodes);
+            eng.cut = saved_cut;
+            eng.cut_name = saved_cut_name;
+            return Ok(ViolatedProbe::Limit(r));
+        }
+        if vadv.next.is_empty() {
+            eng.nodes.truncate(saved_nodes);
+            eng.cut = saved_cut;
+            eng.cut_name = saved_cut_name;
+            return Ok(ViolatedProbe::None);
+        }
+        for &id in &vadv.next {
+            eng.ensure_node_invariants(id, vline)?;
+        }
+        vlast = Some((vindex, vline, vadv.next.len()));
+        vfrontier = vadv.next;
+    }
+    if let Some(&id) = vfrontier.iter().find(|&&id| eng.nodes[id as usize].violated.is_some()) {
+        let (name, viol_line) = eng.nodes[id as usize].violated.clone().unwrap();
+        let mut r = Report::new("invariant", format!("Invariant {} is violated by the recorded behaviour at line {}.", name, viol_line));
+        r.name = Some(name);
+        r.line = Some(viol_line);
+        r.matched = upto_oi + 1;
+        r.candidates = vfrontier.len();
+        r.last_matched = vlast;
+        r.behavior = Some(eng.behavior_to(id));
+        r.notes = notes.to_vec();
+        eng.nodes.truncate(saved_nodes);
+        eng.cut = saved_cut;
+        eng.cut_name = saved_cut_name;
+        return Ok(ViolatedProbe::Found(r));
+    }
+    eng.nodes.truncate(saved_nodes);
+    eng.cut = saved_cut;
+    eng.cut_name = saved_cut_name;
+    Ok(ViolatedProbe::None)
+}
+
 fn run(eng: &mut Engine) -> R<Report> {
     let model = eng.model;
     if let Some(r) = eng.ck.check_assumptions() {
@@ -1540,11 +1716,13 @@ fn run(eng: &mut Engine) -> R<Report> {
     let n = eng.nvars();
     // the initial states
     let mut frontier: Vec<u32> = vec![];
+    let mut init_states: Vec<StateRef> = vec![];
     let mut seen = StateSet::default();
     for s in eng.ck.enumerate_init()? {
         let h = state_hash(&s, n)?;
         if seen.insert(h, s.clone(), n) && eng.constraint_violated(None, &s)?.is_none() {
             frontier.push(eng.nodes.len() as u32);
+            init_states.push(s.clone());
             eng.nodes.push(Node { state: s, parent: NONE, action: ACT_INIT, obs: NONE, violated: None, inv_checked: false });
             if frontier.len() > eng.opts.limit {
                 let mut r = Report::new("limit", format!("The spec has more than {} initial states.", eng.opts.limit));
@@ -1556,6 +1734,7 @@ fn run(eng: &mut Engine) -> R<Report> {
     let mut last: Option<(usize, usize, usize)> = None;
     let mut inv_noted: HashMap<String, ()> = HashMap::new();
     let mut notes: Vec<String> = vec![];
+    let mut had_pruned_violation = false;
     for oi in 0..eng.obs.len() {
         let (index, line) = (eng.obs[oi].index, eng.obs[oi].line);
         let plain = eng.obs[oi].action.is_none();
@@ -1565,7 +1744,8 @@ fn run(eng: &mut Engine) -> R<Report> {
             (if eng.opts.stutter && plain { Zero::Stutter } else { Zero::No }, Some(eng.opts.hidden))
         };
         eng.cut = 0;
-        let adv = eng.advance(&frontier, oi, zero, steps, true)?;
+        let adv = eng.advance(&frontier, oi, zero, steps, true, true)?;
+        had_pruned_violation |= adv.pruned_violation;
         if adv.over_limit {
             let mut r = Report::new(
                 "limit",
@@ -1580,6 +1760,24 @@ fn run(eng: &mut Engine) -> R<Report> {
             return Ok(r);
         }
         if adv.next.is_empty() {
+            if let Some(id) = adv.first_violated {
+                let (name, viol_line) = eng.nodes[id as usize].violated.clone().unwrap();
+                let mut r = Report::new("invariant", format!("Invariant {} is violated by the recorded behaviour at line {}.", name, viol_line));
+                r.name = Some(name);
+                r.line = Some(viol_line);
+                r.matched = oi + 1;
+                r.candidates = adv.violated_total.max(1);
+                r.last_matched = Some((index, line, r.candidates));
+                r.behavior = Some(eng.behavior_to(id));
+                r.notes = notes;
+                return Ok(r);
+            }
+            if had_pruned_violation && !model.invariants.is_empty() {
+                match probe_violated_history(eng, &init_states, oi, &notes)? {
+                    ViolatedProbe::Found(r) | ViolatedProbe::Limit(r) => return Ok(r),
+                    ViolatedProbe::None => {}
+                }
+            }
             let mut r = Report::new("mismatch", String::new());
             r.failed = Some((index, line, eng.obs[oi].json(model)));
             r.last_matched = last;
@@ -1589,97 +1787,31 @@ fn run(eng: &mut Engine) -> R<Report> {
             eng.diagnose(&frontier, oi, &mut r)?;
             r.notes = notes;
             if eng.opts.behavior && last.is_some() {
-                let pick = frontier.iter().copied().find(|&id| eng.nodes[id as usize].violated.is_none()).unwrap_or(frontier[0]);
-                r.behavior = Some(eng.behavior_to(pick));
+                r.behavior = Some(eng.behavior_to(frontier[0]));
             }
             return Ok(r);
         }
-        // Check invariants on any matched nodes not yet checked, deduplicating violated states
-        // superseded by a safe history reaching the exact same state.
-        let mut next_nodes = adv.next;
-        if !model.invariants.is_empty() {
-            for &id in &next_nodes {
-                eng.ensure_node_invariants(id, line)?;
-            }
-            let mut safe_states = StateSet::default();
-            for &id in &next_nodes {
-                if eng.nodes[id as usize].violated.is_none() {
-                    let s = eng.nodes[id as usize].state.clone();
-                    let h = state_hash(&s, n)?;
-                    safe_states.insert(h, s, n);
-                }
-            }
-            let mut pruned_next: Vec<u32> = Vec::with_capacity(next_nodes.len());
-            for &id in &next_nodes {
-                if eng.nodes[id as usize].violated.is_none() {
-                    pruned_next.push(id);
-                } else {
-                    let s = &eng.nodes[id as usize].state;
-                    let h = state_hash(s, n)?;
-                    if !safe_states.contains(h, s, n) {
-                        pruned_next.push(id);
-                    }
-                }
-            }
-            next_nodes = pruned_next;
-            let safe_count = next_nodes.iter().filter(|&&id| eng.nodes[id as usize].violated.is_none()).count();
-            if safe_count == 0 {
-                let id = next_nodes[0];
-                let (name, viol_line) = eng.nodes[id as usize].violated.clone().unwrap();
-                let mut r = Report::new("invariant", format!("Invariant {} is violated by the recorded behaviour at line {}.", name, viol_line));
-                r.name = Some(name);
-                r.line = Some(viol_line);
-                r.matched = oi + 1;
-                r.candidates = next_nodes.len();
-                r.last_matched = Some((index, line, next_nodes.len()));
-                r.behavior = Some(eng.behavior_to(id));
-                r.notes = notes;
-                return Ok(r);
-            }
-            let violated_here: Vec<(u32, String)> = next_nodes
-                .iter()
-                .filter_map(|&id| match &eng.nodes[id as usize].violated {
-                    Some((name, vl)) if *vl == line => Some((id, name.clone())),
-                    _ => None,
-                })
-                .collect();
-            for (_, name) in &violated_here {
+        if !model.invariants.is_empty() && !adv.violated_counts.is_empty() {
+            let total_consistent = adv.next.len() + adv.violated_total;
+            for (name, k) in &adv.violated_counts {
                 if inv_noted.insert(name.clone(), ()).is_none() {
-                    let k = violated_here.iter().filter(|v| v.1 == *name).count();
                     notes.push(format!(
                         "Invariant {} is violated in {} of the {} spec states consistent with the trace at line {}. The trace does not say which state the system was in; model-check the spec.",
-                        name,
-                        k,
-                        next_nodes.len(),
-                        line
+                        name, k, total_consistent, line
                     ));
                 }
             }
         }
-        last = Some((index, line, next_nodes.len()));
-        frontier = next_nodes;
-    }
-    let safe_frontier: Vec<u32> = frontier.iter().copied().filter(|&id| eng.nodes[id as usize].violated.is_none()).collect();
-    if safe_frontier.is_empty() && !frontier.is_empty() {
-        let id = frontier[0];
-        let (name, viol_line) = eng.nodes[id as usize].violated.clone().unwrap();
-        let mut r = Report::new("invariant", format!("Invariant {} is violated by the recorded behaviour at line {}.", name, viol_line));
-        r.name = Some(name);
-        r.line = Some(viol_line);
-        r.matched = eng.obs.len();
-        r.candidates = frontier.len();
-        r.last_matched = last;
-        r.behavior = Some(eng.behavior_to(id));
-        r.notes = notes;
-        return Ok(r);
+        last = Some((index, line, adv.next.len()));
+        frontier = adv.next;
     }
     let mut r = Report::new("conforms", String::new());
     r.matched = eng.obs.len();
-    r.candidates = safe_frontier.len();
+    r.candidates = frontier.len();
     r.last_matched = last;
     r.notes = notes;
     if eng.opts.behavior {
-        r.behavior = Some(eng.behavior_to(safe_frontier[0]));
+        r.behavior = Some(eng.behavior_to(frontier[0]));
     }
     Ok(r)
 }
@@ -1939,18 +2071,43 @@ pub const USAGE: &str = concat!(
     "record or function with at least the key k.\n\n",
     "Exit status: 0 the trace conforms, 20 it does not, 21 the trace is unreadable or malformed,\n",
     "22 too many candidate states (no verdict), 12 the recorded behaviour violates an invariant of the\n",
-    "configuration, 10 assumption, 150 parse error, 151 config error, 255 evaluation error.\n"
+    "configuration, 10 assumption, 150 parse error, 151 config error, 75 evaluation error.\n"
 );
+
+/// Pre-scans `conform` CLI arguments for `-json`, skipping operands of options that take one.
+fn conform_json_requested(argv: &[String]) -> bool {
+    let mut i = 0;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "-json" => return true,
+            "-config" | "-trace" | "-hidden" | "-limit" | "-workers" => {
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
 
 /// `everystate conform ...` (the arguments after `conform`).
 pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 {
+    let json_requested = conform_json_requested(argv);
     let mut opts = ConformOptions::default();
     let (mut spec, mut config, mut trace): (Option<String>, Option<String>, Option<String>) = (None, None, None);
     let mut json = false;
     let mut strict_sany = false;
     let mut i = 0;
     let usage_error = |m: &str| -> i32 {
-        host.print(&format!("Error: {}\n\n{}", m, USAGE));
+        let full = format!("Error: {}", m);
+        if json_requested {
+            let o = Json::Obj(vec![("status".into(), js("cli-error")), ("message".into(), js(&full))]).text();
+            host.print(&format!("{}\n", o));
+            host.eprint(&format!("{}\n", full));
+        } else {
+            host.print(&format!("{}\n\n{}", full, USAGE));
+        }
         1
     };
     while i < argv.len() {
@@ -1987,8 +2144,20 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             "-noconstraints" => opts.constraints = false,
             "-strict-sany" | "--strict-sany" => strict_sany = true,
             "-json" => json = true,
-            // a trace is checked by one thread, whatever the number of workers asked for
-            "-workers" => i += 1,
+            // a trace is checked by one thread, whatever the number of workers asked for,
+            // but the operand is still strictly validated against TLC's worker contract
+            "-workers" => {
+                i += 1;
+                match argv.get(i).map(|s| s.trim()) {
+                    Some(s) if s.eq_ignore_ascii_case("auto") => {}
+                    Some(n) => match n.parse::<i32>() {
+                        Ok(k) if k >= 1 => {}
+                        Ok(_) => return usage_error("at least one worker required."),
+                        Err(_) => return usage_error(&format!("worker number or 'auto' required. But encountered {}", n)),
+                    },
+                    None => return usage_error("expect an integer or 'auto' for -workers option."),
+                }
+            }
             "-h" | "-help" | "--help" => {
                 host.print(USAGE);
                 return 0;

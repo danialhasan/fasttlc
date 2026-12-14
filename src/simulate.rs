@@ -22,7 +22,7 @@ use crate::checker::*;
 use crate::cli::{report, result_json_with, state_text, Reporter};
 use crate::eval::*;
 use crate::intern::*;
-use crate::liveness::{check_postconditions, PreparedLiveness};
+use crate::liveness::{build_counterexample, check_postconditions_with, model_uses_trace, PreparedLiveness};
 use crate::model::*;
 use crate::modules::{def_level, Sym};
 use crate::value::*;
@@ -151,6 +151,9 @@ struct Sim<'a, 'o> {
     /// the successor an action left incompletely specified (shown as the last state of the trace)
     partial: RefCell<Option<StateRef>>,
     live: Option<PreparedLiveness>,
+    uses_trace: bool,
+    var_names: Vec<Name>,
+    trace_recs: Vec<Value>,
 }
 
 /// Strides for trying the other actions when the chosen one has no successor.
@@ -398,12 +401,14 @@ impl<'a, 'o> Sim<'a, 'o> {
         let tr = self.compress(trace, None);
         let n = self.nvars;
         self.ck.states.clear();
+        self.ck.parent.clear();
+        self.ck.act.clear();
         self.ck.succ.clear();
         self.ck.succ_act.clear();
         self.ck.inits.clear();
         let mut index: HashMap<u64, Vec<u32>> = HashMap::new();
         let mut ids: Vec<u32> = Vec::with_capacity(tr.len());
-        for t in &tr {
+        for (step_idx, t) in tr.iter().enumerate() {
             let mut h = Hasher::new();
             let hashed: R<()> = t.state.with(|vals| {
                 for v in &vals[..n] {
@@ -421,6 +426,8 @@ impl<'a, 'o> Sim<'a, 'o> {
                 None => {
                     let i = self.ck.states.len() as u32;
                     self.ck.states.push(t.state.clone());
+                    self.ck.parent.push(if step_idx == 0 { NO_PARENT } else { ids[step_idx - 1] });
+                    self.ck.act.push(if step_idx == 0 { -1 } else { t.action.unwrap_or(0) as i32 });
                     self.ck.succ.push(vec![]);
                     self.ck.succ_act.push(vec![]);
                     bucket.push(i);
@@ -507,7 +514,22 @@ pub fn simulate(model: &Model, opts: &SimOptions, events: &mut dyn SimEvents) ->
     ev.rng.set(rng.next() | 1);
     ev.stats.sim.set(Some((opts.depth.map_or(-1, |d| d as i64), opts.num.map_or(-1, |n| n.min(i64::MAX as u64) as i64), opts.seed, opts.aril)));
     ev.stats.traces.set(0);
-    let mut sim = Sim { model, ck, ev, opts, rng, stats: SimStats::default(), nvars: model.vars.len(), partial: RefCell::new(None), live: None };
+    let uses_trace = model_uses_trace(model);
+    let var_names: Vec<Name> = if uses_trace { model.vars.iter().map(|v| v.name).collect() } else { vec![] };
+    let mut sim = Sim {
+        model,
+        ck,
+        ev,
+        opts,
+        rng,
+        stats: SimStats::default(),
+        nvars: model.vars.len(),
+        partial: RefCell::new(None),
+        live: None,
+        uses_trace,
+        var_names,
+        trace_recs: vec![],
+    };
     let mut out = run(&mut sim, events);
     // Self-check for the test suite (EVERYSTATE_SIM_REPLAY=1): a reported trace must be a behaviour
     // according to the functions the exhaustive checker explores the state space with.
@@ -522,7 +544,7 @@ pub fn simulate(model: &Model, opts: &SimOptions, events: &mut dyn SimEvents) ->
 }
 
 fn run(sim: &mut Sim, events: &mut dyn SimEvents) -> SimOutcome {
-    let (model, opts, ev) = (sim.model, sim.opts, sim.ev);
+    let model = sim.model;
     match PreparedLiveness::new(model, &sim.ck) {
         Err(r) => return sim.outcome(sim.fix(r), false, false),
         Ok(l) => sim.live = l,
@@ -533,6 +555,25 @@ fn run(sim: &mut Sim, events: &mut dyn SimEvents) -> SimOutcome {
     if let Some(r) = sim.ck.check_assumptions() {
         return sim.outcome(sim.fix(r), false, false);
     }
+    let out = {
+        let _trace_prefix_guard = crate::stdlib::TracePrefixGuard::enter();
+        run_body(sim, events)
+    };
+    if !model.postconditions.is_empty() {
+        if out.result.status == "ok" {
+            if let Some(r) = check_postconditions_with(model, &sim.ck, None) {
+                return sim.outcome(sim.fix(r), false, out.final_progress);
+            }
+        } else if out.result.status != "assumption" {
+            let ce = build_counterexample(model, &out.result);
+            let _ = check_postconditions_with(model, &sim.ck, Some(ce));
+        }
+    }
+    out
+}
+
+fn run_body(sim: &mut Sim, events: &mut dyn SimEvents) -> SimOutcome {
+    let (model, opts, ev) = (sim.model, sim.opts, sim.ev);
     if model.inits.is_empty() {
         // a specification without behaviours: only the assumptions are checked
         return sim.outcome(sim.result("ok"), true, false);
@@ -550,6 +591,10 @@ fn run(sim: &mut Sim, events: &mut dyn SimEvents) -> SimOutcome {
     events.init_computed(sim.stats.generated);
     let mut start: Vec<StateRef> = vec![];
     for s in inits {
+        if sim.uses_trace {
+            let rec = crate::stdlib::state_to_record(&sim.var_names, &s);
+            crate::stdlib::set_trace_prefix(s.clone(), vec![rec]);
+        }
         let one = |id: i64| Some(vec![TraceStep { state: s.clone(), action: None, id }]);
         for inv in &model.invariants {
             match sim.ck.eval_pred(inv, &s, None) {
@@ -621,14 +666,26 @@ fn run(sim: &mut Sim, events: &mut dyn SimEvents) -> SimOutcome {
         sim.stats.traces += 1;
         ev.stats.traces.set(sim.stats.traces as i64);
         trace.clear();
-        trace.push(TraceStep { state: start[sim.rng.below(start.len())].clone(), action: None, id: 0 });
+        let init_s = start[sim.rng.below(start.len())].clone();
+        if sim.uses_trace {
+            sim.trace_recs.clear();
+            sim.trace_recs.push(crate::stdlib::state_to_record(&sim.var_names, &init_s));
+            crate::stdlib::set_trace_prefix(init_s.clone(), sim.trace_recs.clone());
+        }
+        trace.push(TraceStep { state: init_s, action: None, id: 0 });
         let mut steps: u32 = 0;
         while opts.depth.map_or(true, |d| steps < d) && !ev.stats.stop_requested.get() {
             steps = steps.saturating_add(1);
             match sim.step(&trace, &mut succs, &mut keep) {
                 Err(out) => return out,
                 Ok(None) => break,
-                Ok(Some((t, a))) => trace.push(TraceStep { state: t, action: Some(a), id: trace.len() as i64 }),
+                Ok(Some((t, a))) => {
+                    if sim.uses_trace {
+                        sim.trace_recs.push(crate::stdlib::state_to_record(&sim.var_names, &t));
+                        crate::stdlib::set_trace_prefix(t.clone(), sim.trace_recs.clone());
+                    }
+                    trace.push(TraceStep { state: t, action: Some(a), id: trace.len() as i64 });
+                }
             }
             sim.stats.longest = sim.stats.longest.max(trace.len().min(u32::MAX as usize) as u32);
             if steps & 255 == 0 {
@@ -657,9 +714,6 @@ fn run(sim: &mut Sim, events: &mut dyn SimEvents) -> SimOutcome {
             events.progress(&sim.stats);
         }
     }
-    if let Some(r) = check_postconditions(model, &sim.ck) {
-        return sim.outcome(sim.fix(r), false, true);
-    }
     sim.outcome(sim.result("ok"), true, true)
 }
 
@@ -687,15 +741,30 @@ impl SimArgs {
         if flag == "-simulate" {
             self.on = true;
             if let Some(a) = argv.get(*i + 1) {
-                if a.contains("stats=") || a.contains("file=") || a.contains("num=") || a.contains("sched") {
+                let is_kv = !a.starts_with('-') && {
+                    let first = a.split(',').next().unwrap_or("");
+                    match first.split_once('=') {
+                        Some((k, _)) => !k.is_empty() && !k.contains('/') && !k.contains('\\'),
+                        None => first == "sched",
+                    }
+                };
+                if is_kv {
                     *i += 1;
                     for part in a.split(',') {
                         if let Some(n) = part.strip_prefix("num=") {
-                            self.num = Some(n.parse::<i64>().map_err(|_| format!("Error: An integer for the number of traces required. But encountered {}", n))?.max(0) as u64);
+                            self.num = Some(
+                                n.parse::<i64>()
+                                    .map_err(|_| format!("Error: An integer for the number of traces required. But encountered {}", n))?
+                                    .max(0) as u64,
+                            );
                         } else if let Some(f) = part.strip_prefix("file=") {
+                            if f.is_empty() {
+                                return Err("Error: A file prefix for the 'file' argument is required.".into());
+                            }
                             self.file = Some(f.to_string());
+                        } else {
+                            return Err(format!("Error: unsupported -simulate option '{}' (supported: num=<n>, file=<prefix>).", part));
                         }
-                        // stats=... and sched=... select reports and schedulers everystate does not have
                     }
                     if self.num.is_none() && self.file.is_some() {
                         return Err("Error: You need to specify a 'num' argument when using the 'file' argument, for example: '\"num=5,file=test.txt\"'.".into());
