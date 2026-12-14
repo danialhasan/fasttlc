@@ -186,6 +186,23 @@ impl Node {
     }
 }
 
+pub enum AssumeProveItem {
+    Expr(Node),
+    New { param: Param, set: Option<Node>, level: i8, loc: Loc },
+    Nested(AssumeProveBody),
+}
+
+pub struct AssumeProveBody {
+    pub items: Vec<AssumeProveItem>,
+    pub prove: Box<Node>,
+}
+
+#[derive(Default)]
+pub struct ProofRefs {
+    pub exprs: Vec<Node>,
+    pub defs: Vec<Node>,
+}
+
 pub enum Unit {
     Variables(Vec<Name>),
     Constants(Vec<Param>),
@@ -193,7 +210,7 @@ pub enum Unit {
     Def(DefNode),
     Instance(InstNode),
     Assume { name: Option<Name>, e: Node, loc: Loc, axiom: bool },
-    Theorem { name: Option<Name>, e: Node, loc: Loc },
+    Theorem { name: Option<Name>, e: Node, ap: Option<AssumeProveBody>, proof: ProofRefs, loc: Loc },
     Module(ModuleNode),
 }
 

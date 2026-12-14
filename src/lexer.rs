@@ -224,6 +224,8 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
             continue;
         }
         if c == '(' && at(i + 1) == '*' {
+            let start_line = line;
+            let start_col = (i - line_start + 1) as u32;
             let mut depth = 1;
             i += 2;
             while i < n && depth > 0 {
@@ -241,6 +243,14 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
                 } else {
                     i += 1;
                 }
+            }
+            if depth > 0 {
+                return Err(Box::new(Fail::Tla(TlaError {
+                    msg: format!("Unterminated block comment starting at line {}, col {} of module {}", start_line, start_col, module_name),
+                    loc: Some([start_line, start_col, line, (i - line_start) as u32]),
+                    module: Some(module_name.to_string()),
+                    kind: "parse",
+                })));
             }
             continue;
         }
@@ -264,14 +274,35 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
             let mut s = String::new();
             while i < n && src[i] != '"' {
                 if src[i] == '\\' {
-                    let e = at(i + 1);
-                    s.push(match e {
-                        'n' => '\n',
-                        't' => '\t',
-                        'r' => '\r',
-                        'f' => '\x0c',
-                        _ => e,
-                    });
+                    if i + 1 >= n {
+                        return Err(Box::new(Fail::Tla(TlaError {
+                            msg: "Unterminated string".into(),
+                            loc: Some([line, (start - line_start + 1) as u32, line, (i - line_start) as u32]),
+                            module: Some(module_name.to_string()),
+                            kind: "parse",
+                        })));
+                    }
+                    let e = src[i + 1];
+                    match e {
+                        '"' => s.push('"'),
+                        '\\' => s.push('\\'),
+                        't' => s.push('\t'),
+                        'n' => s.push('\n'),
+                        'f' => s.push('\x0c'),
+                        'r' => s.push('\r'),
+                        _ => {
+                            let col = (i + 1 - line_start + 1) as u32;
+                            return Err(Box::new(Fail::Tla(TlaError {
+                                msg: format!(
+                                    "Lexical error at line {}, column {}.  Encountered: \"{}\" ({}), after : \"\\\\\"",
+                                    line, col, e, e as u32
+                                ),
+                                loc: Some([line, (i - line_start + 1) as u32, line, (i + 2 - line_start) as u32]),
+                                module: Some(module_name.to_string()),
+                                kind: "parse",
+                            })));
+                        }
+                    }
                     i += 2;
                 } else if src[i] == '\n' {
                     return Err(Box::new(Fail::Tla(TlaError {
@@ -284,6 +315,14 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
                     s.push(src[i]);
                     i += 1;
                 }
+            }
+            if i >= n {
+                return Err(Box::new(Fail::Tla(TlaError {
+                    msg: "Unterminated string".into(),
+                    loc: Some([line, (start - line_start + 1) as u32, line, (i - line_start) as u32]),
+                    module: Some(module_name.to_string()),
+                    kind: "parse",
+                })));
             }
             i += 1;
             push!(T::Str, s.as_str(), start, i, 0);
@@ -301,11 +340,25 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
                         i += 1;
                     }
                     word = src[start..i].iter().collect();
-                    let f: f64 = word.parse().unwrap_or(0.0);
-                    push!(T::Num, word.as_str(), start, i, f as i64);
+                    return Err(Box::new(Fail::Tla(TlaError {
+                        msg: format!("TLC can't handle real numbers.\n{}", word),
+                        loc: Some([line, (start - line_start + 1) as u32, line, (i - line_start) as u32]),
+                        module: Some(module_name.to_string()),
+                        kind: "config",
+                    })));
                 } else {
-                    let v: i64 = word.parse().unwrap_or(i64::MAX);
-                    push!(T::Num, word.as_str(), start, i, v);
+                    let v: i32 = match word.parse::<i32>() {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return Err(Box::new(Fail::Tla(TlaError {
+                                msg: format!("TLC can't handle a number this big.\n{}", word),
+                                loc: Some([line, (start - line_start + 1) as u32, line, (i - line_start) as u32]),
+                                module: Some(module_name.to_string()),
+                                kind: "config",
+                            })));
+                        }
+                    };
+                    push!(T::Num, word.as_str(), start, i, v as i64);
                 }
                 continue;
             }
@@ -344,9 +397,20 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
                 }
                 if j > i + 2 && !is_id_char(at(j)) {
                     let digits: String = src[i + 2..j].iter().collect();
-                    let v = i64::from_str_radix(&digits, radix).unwrap_or(i64::MAX);
+                    let raw: String = src[start..j].iter().collect();
+                    let v: i32 = match i32::from_str_radix(&digits, radix) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return Err(Box::new(Fail::Tla(TlaError {
+                                msg: format!("TLC can't handle a number this big.\n{}", raw),
+                                loc: Some([line, (start - line_start + 1) as u32, line, (j - line_start) as u32]),
+                                module: Some(module_name.to_string()),
+                                kind: "config",
+                            })));
+                        }
+                    };
                     i = j;
-                    push!(T::Num, v.to_string().as_str(), start, i, v);
+                    push!(T::Num, v.to_string().as_str(), start, i, v as i64);
                     continue;
                 }
             }

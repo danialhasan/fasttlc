@@ -331,6 +331,9 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
     for (i, v) in vars.iter().enumerate() {
         v.idx.set(i as i32);
     }
+    for &(alias, canon) in &root.var_aliases {
+        alias.idx.set(canon.idx.get());
+    }
     ev.nvars.set(vars.len());
     *ev.var_names.borrow_mut() = vars.iter().map(|v| v.name).collect();
 
@@ -343,6 +346,10 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
     };
 
     // ---- constants ----
+    // Validate all `<-` operator substitutions (arity, cycles, chains) before mutating definitions.
+    let mut pending_substs: Vec<(Sym, &'static Def)> = vec![];
+    let mut lhs_def_ptrs: HashSet<usize> = HashSet::new();
+    let mut rhs_def_ptrs: HashSet<usize> = HashSet::new();
     for c in &cfg.constants {
         let scope = match &c.module {
             // `X <- [M]Def`: TLC always has these standard modules in its module table, also when the
@@ -365,6 +372,14 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
                 Sym::Decl(d) if !d.is_var => d,
                 _ => return config_err(format!("The constant parameter {} is not a constant operator of the specification.", c.name)),
             };
+            if d.arity != args.len() {
+                return config_err(format!(
+                    "The constant {} expects {} arguments, but was given {} in the configuration file.",
+                    c.name,
+                    d.arity,
+                    args.len()
+                ));
+            }
             let existing = d.subst.get().and_then(|sd| sd.builtin.get()).and_then(|b| if let BFn::Table(rows, _) = &b.f { Some(rows) } else { None });
             let rows = match existing {
                 Some(rows) => {
@@ -393,11 +408,41 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
                 Some(Sym::Def(t)) => t,
                 _ => return config_err(format!("The configuration file substitutes for {} with the undefined identifier {}.", c.name, sub)),
             };
-            match s {
-                Sym::Decl(d) if !d.is_var => d.subst.set(Some(target)),
-                Sym::Def(d) => d.over.set(Some(target)),
-                _ => {}
+            let lhs_arity = match s {
+                Sym::Decl(d) if !d.is_var => d.arity,
+                Sym::Def(d) => d.params.len(),
+                Sym::Decl(_) => return config_err(format!("The configuration file cannot substitute for variable {}.", c.name)),
+            };
+            if lhs_arity != target.params.len() {
+                return config_err(format!(
+                    "The configuration file substitutes for {} with {} of different number of arguments.",
+                    c.name, sub
+                ));
             }
+            let target_ptr = target as *const Def as usize;
+            if let Sym::Def(ld) = s {
+                let lhs_ptr = ld as *const Def as usize;
+                if lhs_ptr == target_ptr || lhs_def_ptrs.contains(&target_ptr) {
+                    return config_err(format!(
+                        "In the configuration file, the identifier {} appears\non the right-hand side of a <- after already appearing on the\nleft-hand side of one.",
+                        sub
+                    ));
+                }
+                if rhs_def_ptrs.contains(&lhs_ptr) {
+                    return config_err(format!(
+                        "In the configuration file, the identifier {} appears\non the left-hand side of a <- after already appearing on the\nright-hand side of one.",
+                        c.name
+                    ));
+                }
+                lhs_def_ptrs.insert(lhs_ptr);
+            } else if lhs_def_ptrs.contains(&target_ptr) {
+                return config_err(format!(
+                    "In the configuration file, the identifier {} appears\non the right-hand side of a <- after already appearing on the\nleft-hand side of one.",
+                    sub
+                ));
+            }
+            rhs_def_ptrs.insert(target_ptr);
+            pending_substs.push((s, target));
         } else {
             match s {
                 Sym::Decl(d) if !d.is_var => {
@@ -413,6 +458,13 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
                 }
                 _ => {}
             }
+        }
+    }
+    for (s, target) in pending_substs {
+        match s {
+            Sym::Decl(d) if !d.is_var => d.subst.set(Some(target)),
+            Sym::Def(d) => d.over.set(Some(target)),
+            _ => {}
         }
     }
     // A constant replaced by a definition that is not constant-level (TLC evaluates the replacement at startup).
@@ -453,43 +505,9 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
         }
     }
 
-    // SANY's level check: a temporal operator may not be applied to an action (no "raw TLA")
-    {
-        let mut errs: Vec<String> = vec![];
-        fn walk(x: N, root_name: &str, errs: &mut Vec<String>) {
-            if let E::Op(K::Always | K::Eventually | K::LeadsTo | K::Guarantee, a) = &x.e {
-                for arg in a {
-                    if !arg.is_k(K::BoxAct) && !arg.is_k(K::AngleAct) && level_of(arg) == 2 {
-                        let l = arg.loc;
-                        errs.push(format!(
-                            "line {}, col {} to line {}, col {} of module {}\n\nAction used where only temporal formula or state predicate allowed.",
-                            l[0],
-                            l[1],
-                            l[2],
-                            l[3],
-                            arg.module_str().unwrap_or_else(|| root_name.to_string())
-                        ));
-                    }
-                }
-            }
-            for_children(x, &mut |c| walk(c, root_name, errs));
-        }
-        for mname in &loader.load_order {
-            for d in &loader.modules[mname].own_defs {
-                if let Some(b) = d.body.get() {
-                    walk(b, root_name, &mut errs);
-                }
-            }
-        }
-        if !errs.is_empty() {
-            return Err(Box::new(Fail::Tla(TlaError {
-                msg: format!("Semantic errors:\n\n*** Errors: {}\n\n{}", errs.len(), errs.join("\n\n\n")),
-                loc: None,
-                module: Some(root_name.to_string()),
-                kind: "semantic",
-            })));
-        }
-    }
+    // Compositional SANY level checking (including []/[A]_v, <>/<<A>>_v, ~>, -+->, WF/SF, primes,
+    // ASSUME/AXIOM constant-level checks, and operator parameter constraints) now runs during
+    // Loader::process in modules.rs.
 
     let mut b = Builder { ev, inits: vec![], actions: vec![], invariants: vec![], implied_inits: vec![], implied_actions: vec![], fairness: vec![], live_props: vec![], next_pred: None };
     let mut constraints = vec![];
@@ -587,7 +605,7 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
         b.inits.clear();
         b.next_pred = None;
     }
-    let no_behavior = (cfg.spec.is_none() && cfg.init.is_none() && cfg.next.is_none()) || vars.is_empty();
+    let no_behavior = vars.is_empty();
     if b.inits.is_empty() && !no_behavior {
         return config_err("The configuration file did not specify the initial state predicate.".into());
     }
