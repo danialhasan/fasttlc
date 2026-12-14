@@ -129,11 +129,32 @@ fn starts_with(src: &[char], i: usize, s: &str) -> bool {
 
 /// `intern`: whether identifier / keyword tokens are interned as strings (TLC interns every token image).
 pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
+    // Normalize CRLF and standalone CR line endings to LF before tab expansion and lexing
+    // so `\*` comments, block comments, string literals, and column positions match SANY.
+    let normalized;
+    let src_norm: &str = if src0.contains('\r') {
+        let mut out = String::with_capacity(src0.len());
+        let mut chars = src0.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            } else {
+                out.push(c);
+            }
+        }
+        normalized = out;
+        &normalized
+    } else {
+        src0
+    };
     let expanded;
-    let src_str: &str = if src0.contains('\t') {
-        let mut out = String::with_capacity(src0.len() + 64);
+    let src_str: &str = if src_norm.contains('\t') {
+        let mut out = String::with_capacity(src_norm.len() + 64);
         let mut first = true;
-        for l in src0.split('\n') {
+        for l in src_norm.split('\n') {
             if !first {
                 out.push('\n');
             }
@@ -159,7 +180,7 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
         expanded = out;
         &expanded
     } else {
-        src0
+        src_norm
     };
     let src: Vec<char> = src_str.chars().collect();
     let n = src.len();

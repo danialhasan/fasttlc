@@ -491,7 +491,7 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
             match &*e {
                 Fail::Tla(t) if t.kind == "stack" => continue,
                 Fail::Tla(t) => {
-                    if def_level(sd) > 0 || ev.st_touch.get() != s0 {
+                    if loader.compositional_def_level(sd) > 0 || ev.st_touch.get() != s0 {
                         return config_err(format!("The configuration file substitutes constant {} with non-constant {} - specifically: {}", c.name, sub, t.msg));
                     }
                 }
@@ -521,24 +521,52 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
             if !dd.params.is_empty() {
                 return config_err(format!("The invariant {} cannot take arguments.", n));
             }
-            if def_level(dd) >= 2 {
+            if loader.compositional_def_level(dd) >= 2 {
                 return config_err(format!("The invariant {} is not a state predicate (it has primed variables or temporal operators).", n));
             }
         }
         b.invariants.push(Pred { name: n.clone(), e: mk_app(n, d), ctx: None });
     }
     for n in &cfg.constraints {
-        constraints.push(Pred { name: n.clone(), e: mk_app(n, get_def(n, "constraint")?), ctx: None });
+        let d = get_def(n, "constraint")?;
+        if let Sym::Def(dd) = d {
+            if !dd.params.is_empty() {
+                return config_err(format!("The constraint {} cannot take arguments.", n));
+            }
+        }
+        constraints.push(Pred { name: n.clone(), e: mk_app(n, d), ctx: None });
     }
     for n in &cfg.action_constraints {
-        action_constraints.push(Pred { name: n.clone(), e: mk_app(n, get_def(n, "action constraint")?), ctx: None });
+        let d = get_def(n, "action constraint")?;
+        if let Sym::Def(dd) = d {
+            if !dd.params.is_empty() {
+                return config_err(format!("The action constraint {} cannot take arguments.", n));
+            }
+        }
+        action_constraints.push(Pred { name: n.clone(), e: mk_app(n, d), ctx: None });
     }
     let view = match &cfg.view {
-        Some(v) => Some(Pred { name: v.clone(), e: mk_app(v, get_def(v, "view")?), ctx: None }),
+        Some(v) => {
+            let d = get_def(v, "view")?;
+            if let Sym::Def(dd) = d {
+                if !dd.params.is_empty() {
+                    return config_err(format!("The view {} cannot take arguments.", v));
+                }
+            }
+            Some(Pred { name: v.clone(), e: mk_app(v, d), ctx: None })
+        }
         None => None,
     };
     let alias = match &cfg.alias {
-        Some(a) => Some(Pred { name: a.clone(), e: mk_app(a, get_def(a, "alias")?), ctx: None }),
+        Some(a) => {
+            let d = get_def(a, "alias")?;
+            if let Sym::Def(dd) = d {
+                if !dd.params.is_empty() {
+                    return config_err(format!("The alias {} cannot take arguments.", a));
+                }
+            }
+            Some(Pred { name: a.clone(), e: mk_app(a, d), ctx: None })
+        }
         None => None,
     };
     for n in &cfg.postconditions {
@@ -564,7 +592,7 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
             if !sd.params.is_empty() {
                 return config_err(format!("The possible {} specified in the configuration file\nrequires arguments.", n));
             }
-            let lv = def_level(sd);
+            let lv = loader.compositional_def_level(sd);
             if lv >= 3 {
                 return config_err(format!("The possible {} specified in the configuration file\nis a temporal formula; only state- and action-level predicates are supported.", n));
             }
@@ -593,10 +621,20 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
     } else {
         if let Some(i) = &cfg.init {
             let d = get_def(i, "initial predicate")?;
+            if let Sym::Def(dd) = d {
+                if !dd.params.is_empty() {
+                    return config_err(format!("The initial predicate {} cannot take arguments.", i));
+                }
+            }
             b.inits.push(Pred { name: i.clone(), e: mk_app(i, d), ctx: None });
         }
         if let Some(nx) = &cfg.next {
             let d = get_def(nx, "next state action")?;
+            if let Sym::Def(dd) = d {
+                if !dd.params.is_empty() {
+                    return config_err(format!("The next state action {} cannot take arguments.", nx));
+                }
+            }
             b.next_pred = Some((mk_app(nx, d), None, nx.clone()));
         }
     }

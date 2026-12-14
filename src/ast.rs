@@ -203,6 +203,30 @@ pub struct ProofRefs {
     pub defs: Vec<Node>,
 }
 
+#[derive(Default)]
+pub enum Proof {
+    #[default]
+    Empty,
+    Leaf(ProofRefs),
+    Steps(Vec<ProofStep>),
+}
+
+pub enum ProofStep {
+    Qed(Box<Proof>),
+    UseHide(ProofRefs),
+    Define(Vec<LetDef>),
+    Have(Node),
+    Witness(Vec<Node>),
+    Take(Vec<Bound>, Loc),
+    Pick { bounds: Vec<Bound>, body: Node, proof: Box<Proof>, loc: Loc },
+    Case { expr: Node, proof: Box<Proof> },
+    SufficesExpr { expr: Node, proof: Box<Proof> },
+    SufficesAp { ap: AssumeProveBody, proof: Box<Proof> },
+    AssumeProve { ap: AssumeProveBody, proof: Box<Proof> },
+    Instance(InstNode),
+    Expr { expr: Node, proof: Box<Proof> },
+}
+
 pub enum Unit {
     Variables(Vec<Name>),
     Constants(Vec<Param>),
@@ -210,7 +234,8 @@ pub enum Unit {
     Def(DefNode),
     Instance(InstNode),
     Assume { name: Option<Name>, e: Node, loc: Loc, axiom: bool },
-    Theorem { name: Option<Name>, e: Node, ap: Option<AssumeProveBody>, proof: ProofRefs, loc: Loc },
+    Theorem { name: Option<Name>, e: Node, ap: Option<AssumeProveBody>, proof: Proof, loc: Loc },
+    UseHide(ProofRefs),
     Module(ModuleNode),
 }
 

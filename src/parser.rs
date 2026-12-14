@@ -348,8 +348,8 @@ impl Parser {
                 }
                 "USE" | "HIDE" => {
                     self.next()?;
-                    self.parse_use_body()?;
-                    return Ok(None);
+                    let refs = self.parse_use_body()?;
+                    return Ok(Some(Unit::UseHide(refs)));
                 }
                 _ => {}
             }
@@ -571,7 +571,7 @@ impl Parser {
         Ok(refs)
     }
 
-    fn parse_proof_opt(&mut self) -> R<ProofRefs> {
+    fn parse_proof_opt(&mut self) -> R<Proof> {
         let t = self.peek().clone();
         if t.t == T::Kw {
             match &*t.v {
@@ -581,107 +581,126 @@ impl Parser {
                 }
                 "OBVIOUS" | "OMITTED" => {
                     self.next()?;
-                    return Ok(ProofRefs::default());
+                    return Ok(Proof::Empty);
                 }
                 "BY" => {
                     self.next()?;
-                    return self.parse_use_body();
+                    return Ok(Proof::Leaf(self.parse_use_body()?));
                 }
                 _ => {}
             }
         }
         if t.t == T::Step {
-            self.parse_steps()?;
+            return Ok(Proof::Steps(self.parse_steps()?));
         }
-        Ok(ProofRefs::default())
+        Ok(Proof::Empty)
     }
 
-    fn parse_steps(&mut self) -> R<()> {
+    fn parse_steps(&mut self) -> R<Vec<ProofStep>> {
+        let mut steps = vec![];
         loop {
             if self.peek().t != T::Step {
-                return Ok(());
+                return Ok(steps);
             }
-            self.next()?;
+            let st = self.next()?;
             let k = self.peek().clone();
             if k.t == T::Kw {
                 match &*k.v {
                     "QED" => {
                         self.next()?;
-                        let _ = self.parse_proof_opt()?;
-                        return Ok(());
+                        let p = self.parse_proof_opt()?;
+                        steps.push(ProofStep::Qed(Box::new(p)));
+                        return Ok(steps);
                     }
                     "USE" | "HIDE" => {
                         self.next()?;
-                        self.parse_use_body()?;
+                        let refs = self.parse_use_body()?;
+                        steps.push(ProofStep::UseHide(refs));
                         continue;
                     }
                     "DEFINE" => {
                         self.next()?;
-                        self.parse_step_defs()?;
+                        let defs = self.parse_step_defs()?;
+                        steps.push(ProofStep::Define(defs));
                         continue;
                     }
                     "HAVE" => {
                         self.next()?;
-                        self.parse_expr()?;
+                        let expr = self.parse_expr()?;
+                        steps.push(ProofStep::Have(expr));
                         continue;
                     }
                     "WITNESS" => {
                         self.next()?;
+                        let mut exprs = vec![];
                         loop {
-                            self.parse_expr()?;
+                            exprs.push(self.parse_expr()?);
                             if !self.eat_op(",")? {
                                 break;
                             }
                         }
+                        steps.push(ProofStep::Witness(exprs));
                         continue;
                     }
                     "TAKE" => {
                         self.next()?;
-                        self.parse_take_bounds()?;
+                        let bounds = self.parse_take_bounds()?;
+                        let loc = [st.line, st.col, self.last.line, self.last.ec];
+                        steps.push(ProofStep::Take(bounds, loc));
                         continue;
                     }
                     "PICK" => {
                         self.next()?;
-                        self.parse_take_bounds()?;
+                        let bounds = self.parse_take_bounds()?;
                         self.expect_op(":")?;
-                        self.parse_expr()?;
-                        self.parse_proof_opt()?;
+                        let body = self.parse_expr()?;
+                        let loc = [st.line, st.col, self.last.line, self.last.ec];
+                        let proof = Box::new(self.parse_proof_opt()?);
+                        steps.push(ProofStep::Pick { bounds, body, proof, loc });
                         continue;
                     }
                     "CASE" => {
                         self.next()?;
-                        self.parse_expr()?;
-                        self.parse_proof_opt()?;
+                        let expr = self.parse_expr()?;
+                        let proof = Box::new(self.parse_proof_opt()?);
+                        steps.push(ProofStep::Case { expr, proof });
                         continue;
                     }
                     "SUFFICES" => {
                         self.next()?;
                         if self.iskw("ASSUME") {
-                            self.parse_assume_prove()?;
+                            let (_, ap) = self.parse_assume_prove()?;
+                            let proof = Box::new(self.parse_proof_opt()?);
+                            steps.push(ProofStep::SufficesAp { ap, proof });
                         } else {
-                            self.parse_expr()?;
+                            let expr = self.parse_expr()?;
+                            let proof = Box::new(self.parse_proof_opt()?);
+                            steps.push(ProofStep::SufficesExpr { expr, proof });
                         }
-                        self.parse_proof_opt()?;
                         continue;
                     }
                     "ASSUME" => {
-                        self.parse_assume_prove()?;
-                        self.parse_proof_opt()?;
+                        let (_, ap) = self.parse_assume_prove()?;
+                        let proof = Box::new(self.parse_proof_opt()?);
+                        steps.push(ProofStep::AssumeProve { ap, proof });
                         continue;
                     }
                     "INSTANCE" => {
-                        self.parse_instance()?;
+                        let inst = self.parse_instance()?;
+                        steps.push(ProofStep::Instance(inst));
                         continue;
                     }
                     _ => {}
                 }
             }
             if self.looks_like_def() {
-                self.parse_step_defs()?;
+                let defs = self.parse_step_defs()?;
+                steps.push(ProofStep::Define(defs));
                 continue;
             }
-            self.parse_expr()?;
-            self.parse_proof_opt()?;
+            let expr = self.parse_expr()?;
+            let proof = Box::new(self.parse_proof_opt()?);
+            steps.push(ProofStep::Expr { expr, proof });
         }
     }
 
@@ -697,31 +716,36 @@ impl Parser {
         r
     }
 
-    fn parse_step_defs(&mut self) -> R<()> {
+    fn parse_step_defs(&mut self) -> R<Vec<LetDef>> {
+        let mut defs = vec![];
         loop {
-            self.parse_def()?;
+            defs.push(self.parse_def()?);
             if !(self.peek().t == T::Id && self.looks_like_def()) {
                 break;
             }
         }
-        Ok(())
+        Ok(defs)
     }
 
-    fn parse_take_bounds(&mut self) -> R<()> {
-        let save = self.p;
-        if let Ok(b) = self.parse_bounds() {
-            if !b.is_empty() {
-                return Ok(());
+    fn parse_take_bounds(&mut self) -> R<Vec<Bound>> {
+        if let Some(b) = self.attempt(|s| {
+            let b = s.parse_bounds()?;
+            if b.is_empty() {
+                s.fail("Expected bound")
+            } else {
+                Ok(b)
             }
+        }) {
+            return Ok(b);
         }
-        self.p = save;
+        let mut names = vec![];
         loop {
-            self.expect_id()?;
+            names.push(name(&self.expect_id()?.v));
             if !self.eat_op(",")? {
                 break;
             }
         }
-        Ok(())
+        Ok(vec![Bound { names: Some(names), tuple: None, set: None }])
     }
 
     // ---------- expressions ----------

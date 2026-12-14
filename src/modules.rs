@@ -48,16 +48,44 @@ pub(crate) struct HoCall {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeclCall {
+    pub decl: Name,
+    /// For each argument position j of `decl(...)`: (base_level, param_indices, decl_names)
+    pub arg_specs: Vec<(i8, Vec<usize>, Vec<Name>)>,
+    pub max_result: i8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OuterHoCall {
+    /// Enclosing scope depth (1 = immediate parent LevelChecker's Param, 2 = grandparent, ...)
+    pub depth: usize,
+    pub outer_idx: usize,
+    /// For each argument j passed to the outer operator param:
+    /// (base_level, inner_param_indices, outer_params: Vec<(depth, idx)>, decls: Vec<Name>)
+    pub arg_specs: Vec<(i8, Vec<usize>, Vec<(usize, usize)>, Vec<Name>)>,
+    pub max_result: i8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OpLevelSig {
     pub base_level: i8,
     pub max_param: Vec<i8>,
     pub weight: Vec<bool>,
     pub ho_calls: Vec<HoCall>,
+    pub decls: Vec<Name>,
+    pub decl_calls: Vec<DeclCall>,
 }
 
 impl OpLevelSig {
     fn init(arity: usize) -> Self {
-        OpLevelSig { base_level: 0, max_param: vec![3; arity], weight: vec![false; arity], ho_calls: vec![] }
+        OpLevelSig {
+            base_level: 0,
+            max_param: vec![3; arity],
+            weight: vec![false; arity],
+            ho_calls: vec![],
+            decls: vec![],
+            decl_calls: vec![],
+        }
     }
     fn join_from(&mut self, other: &OpLevelSig) -> bool {
         let mut changed = false;
@@ -78,6 +106,18 @@ impl OpLevelSig {
         for hc in &other.ho_calls {
             if !self.ho_calls.contains(hc) {
                 self.ho_calls.push(hc.clone());
+                changed = true;
+            }
+        }
+        for &d in &other.decls {
+            if !self.decls.contains(&d) {
+                self.decls.push(d);
+                changed = true;
+            }
+        }
+        for dc in &other.decl_calls {
+            if !self.decl_calls.contains(dc) {
+                self.decl_calls.push(dc.clone());
                 changed = true;
             }
         }
@@ -224,6 +264,7 @@ pub struct ModuleInfo {
     pub var_aliases: Vec<(&'static Decl, &'static Decl)>,
     pub(crate) submodules: HashMap<Name, Rc<ModuleInfo>>,
     pub(crate) decl_max_level: HashMap<Name, i8>,
+    pub(crate) decl_calls: Vec<DeclCall>,
 }
 
 pub type SourceResolver = Box<dyn Fn(&str) -> Option<String>>;
@@ -334,6 +375,8 @@ pub struct Loader {
     except_val_depth: usize,
     /// instantiated target modules keyed by `*const InstNode as usize` for level checking
     inst_targets: HashMap<usize, Rc<ModuleInfo>>,
+    /// per-pass memoization of `sig_of_def` keyed by `*const Def as usize` (prevents exponential blowup & cycle overflow)
+    pass_sig_cache: RefCell<HashMap<usize, OpLevelSig>>,
 }
 
 fn sem_err<T>(msg: String, loc: Option<Loc>, module: Name) -> R<T> {
@@ -361,15 +404,22 @@ impl Loader {
             strict_forward: false,
             except_val_depth: 0,
             inst_targets: HashMap::new(),
+            pass_sig_cache: RefCell::new(HashMap::new()),
         }
     }
 
     fn scan_extra_modules(&mut self, src: &str) {
-        // /^[ \t]*-{4,}[ \t]*MODULE[ \t]+(\w+)[ \t]*-{4,}/gm
+        // /^[ \t]*-{4,}[ \t]*MODULE[ \t]+(\w+)[ \t]*-{4,}/gm (handles LF, CRLF, and standalone CR)
         let mut first = true;
+        let bytes = src.as_bytes();
         let mut offset = 0usize;
         let mut nl = 0usize;
-        for line in src.split('\n') {
+        while offset <= bytes.len() {
+            let mut end = offset;
+            while end < bytes.len() && bytes[end] != b'\n' && bytes[end] != b'\r' {
+                end += 1;
+            }
+            let line = &src[offset..end];
             let b = line.as_bytes();
             let mut i = 0;
             let ws = |i: &mut usize| {
@@ -414,7 +464,14 @@ impl Loader {
                     self.extra_sources.insert(w, "\n".repeat(nl) + &src[offset..]);
                 }
             }
-            offset += line.len() + 1;
+            if end >= bytes.len() {
+                break;
+            }
+            if bytes[end] == b'\r' && end + 1 < bytes.len() && bytes[end + 1] == b'\n' {
+                offset = end + 2;
+            } else {
+                offset = end + 1;
+            }
             nl += 1;
         }
     }
@@ -600,23 +657,30 @@ impl Loader {
             Expose(Name),
             Recursive(Name, usize, Loc),
             Def(&'static Def),
-            Theorem { def: Option<&'static Def>, e: N, ap: Option<&'static AssumeProveBody>, proof: &'static ProofRefs },
+            Theorem { def: Option<&'static Def>, e: N, ap: Option<&'static AssumeProveBody>, proof: &'static Proof },
+            UseHide(&'static ProofRefs),
             Assume(&'static Assume, Option<Name>),
             Instance(&'static InstNode, Rc<Vec<InstSubst>>, Vec<Name>, Rc<ModuleInfo>),
         }
         let mut steps: Vec<ModuleStep> = vec![];
         let mut theorem_defs: Vec<&'static Def> = vec![];
-        let mut level_theorems: Vec<(N, Option<&'static AssumeProveBody>)> = vec![];
+        let mut level_theorems: Vec<(N, Option<&'static AssumeProveBody>, &'static Proof)> = vec![];
+        let mut level_use_hides: Vec<&'static ProofRefs> = vec![];
         let mut level_instances: Vec<LevelInst> = vec![];
+        let mut level_inst_defs: Vec<&'static Def> = vec![];
         for u in &ast.units {
             match u {
                 Unit::Variables(names) => {
                     for n in names {
+                        if info.inst_prefixes.contains(n) {
+                            return sem_err(format!("Multiply-defined symbol '{}' in module {}", n, me), None, me);
+                        }
                         if let Some(Sym::Decl(prev)) = info.syms.get(*n) {
                             if prev.is_var {
                                 if !info.vars.iter().any(|x| x.name == *n) {
                                     info.vars.push(prev);
                                 }
+                                info.exports.set(*n, Sym::Decl(prev));
                                 steps.push(ModuleStep::Expose(*n));
                                 continue;
                             }
@@ -629,11 +693,15 @@ impl Loader {
                 }
                 Unit::Constants(decls) => {
                     for p in decls {
+                        if info.inst_prefixes.contains(&p.name) {
+                            return sem_err(format!("Multiply-defined symbol '{}' in module {}", p.name, me), None, me);
+                        }
                         if let Some(Sym::Decl(prev)) = info.syms.get(p.name) {
                             if !prev.is_var && prev.arity == p.arity {
                                 if !info.consts.iter().any(|x| x.name == p.name) {
                                     info.consts.push(prev);
                                 }
+                                info.exports.set(p.name, Sym::Decl(prev));
                                 steps.push(ModuleStep::Expose(p.name));
                                 continue;
                             }
@@ -645,6 +713,9 @@ impl Loader {
                     }
                 }
                 Unit::Def(dn) => {
+                    if info.inst_prefixes.contains(&dn.name) {
+                        return sem_err(format!("Multiply-defined symbol '{}' in module {}", dn.name, me), Some(dn.loc), me);
+                    }
                     let def = leak(Def::new(dn.name, dn.params.clone(), Some(&dn.body), me, dn.local, dn.loc));
                     add(&mut info, &self.globals, false, me, dn.name, Sym::Def(def), dn.local, dn.loc)?;
                     info.own_defs.push(def);
@@ -660,6 +731,9 @@ impl Loader {
                     self.inst_targets.insert(u as *const InstNode as usize, m.clone());
                     let prefix = u.name;
                     if let Some(p) = prefix {
+                        if info.syms.get(p).is_some() || info.inst_prefixes.contains(&p) {
+                            return sem_err(format!("Multiply-defined symbol '{}' in module {}", p, me), Some(u.loc), me);
+                        }
                         info.inst_prefixes.insert(p);
                     }
                     let mut inst_names: Vec<Name> = vec![];
@@ -688,6 +762,7 @@ impl Loader {
                         def.inst = Some(Inst { orig: sd, substs: substs.clone(), nparams: u.params.len(), env_cache: RefCell::new(None) });
                         let def = leak(def);
                         add(&mut info, &self.globals, false, me, dname, Sym::Def(def), u.local, sd.loc)?;
+                        level_inst_defs.push(def);
                         inst_names.push(dname);
                     }
                     level_instances.push((u, substs.clone(), m.clone()));
@@ -714,8 +789,12 @@ impl Loader {
                     } else {
                         None
                     };
-                    level_theorems.push((e, ap.as_ref()));
+                    level_theorems.push((e, ap.as_ref(), proof));
                     steps.push(ModuleStep::Theorem { def, e, ap: ap.as_ref(), proof });
+                }
+                Unit::UseHide(refs) => {
+                    level_use_hides.push(refs);
+                    steps.push(ModuleStep::UseHide(refs));
                 }
                 Unit::Module(m) => {
                     let i = self.process(m, Some(&info))?;
@@ -818,13 +897,18 @@ impl Loader {
                             self.resolve_assume_prove(ap_body, Some(proof), &mut scope, &info)?;
                         } else {
                             self.resolve(e, &mut scope, &info)?;
-                            self.resolve_proof_refs(proof, &mut scope, &info)?;
+                            self.resolve_proof(proof, &mut scope, &info)?;
                         }
                         if let Some(d) = def {
                             if let Some(v) = self.declared_visible.as_mut() {
                                 v.insert(d.name);
                             }
                         }
+                    }
+                    ModuleStep::UseHide(refs) => {
+                        self.lab = Default::default();
+                        self.except_val_depth = 0;
+                        self.resolve_proof_refs(refs, &mut vec![], &info)?;
                     }
                     ModuleStep::Assume(a, opt_nm) => {
                         if let Some(nm) = opt_nm {
@@ -865,6 +949,14 @@ impl Loader {
                         self.except_val_depth = 0;
                         for s in substs.iter() {
                             self.resolve_arg(s.e, ExpectedArg::Exact(s.arity), &mut scope, &info)?;
+                            let mut seen_inst: HashSet<usize> = HashSet::new();
+                            if subst_reaches_inst(s.e, &substs, &mut seen_inst) {
+                                return sem_err(
+                                    format!("Circular INSTANCE definition involving module {}.", u.module),
+                                    Some(s.e.loc),
+                                    me,
+                                );
+                            }
                         }
                         if let Some(v) = self.declared_visible.as_mut() {
                             if let Some(prefix) = u.name {
@@ -887,22 +979,22 @@ impl Loader {
         self.except_val_depth = prev_except;
         res?;
         // pass 3: compositional TLA+ SANY level checking (F-52, F-53, F-54)
-        self.check_module_levels(&mut info, &level_theorems, &level_instances)?;
+        self.check_module_levels(&mut info, &level_theorems, &level_use_hides, &level_instances, &level_inst_defs)?;
         for s in &ast.strings {
             str_id(s);
         }
         Ok(info)
     }
 
-    fn resolve_assume_prove(
+    fn resolve_assume_prove_entries(
         &mut self,
         ap: &'static AssumeProveBody,
-        proof: Option<&'static ProofRefs>,
         scope: &mut Scope,
         m: &ModuleInfo,
-    ) -> R<()> {
+    ) -> R<Vec<ScopeEntry>> {
         let mark = scope.len();
         let me = m.name.unwrap();
+        let mut added = vec![];
         for item in &ap.items {
             match item {
                 AssumeProveItem::Expr(e) => {
@@ -913,7 +1005,9 @@ impl Loader {
                         self.resolve(s, scope, m)?;
                     }
                     self.check_bind(param.name, scope, *loc, me)?;
-                    scope.push(ScopeEntry::param(param));
+                    let entry = ScopeEntry::param(param);
+                    added.push(entry.clone());
+                    scope.push(entry);
                 }
                 AssumeProveItem::Nested(nested) => {
                     self.resolve_assume_prove(nested, None, scope, m)?;
@@ -921,8 +1015,22 @@ impl Loader {
             }
         }
         self.resolve(&ap.prove, scope, m)?;
+        scope.truncate(mark);
+        Ok(added)
+    }
+
+    fn resolve_assume_prove(
+        &mut self,
+        ap: &'static AssumeProveBody,
+        proof: Option<&'static Proof>,
+        scope: &mut Scope,
+        m: &ModuleInfo,
+    ) -> R<()> {
+        let mark = scope.len();
+        let added = self.resolve_assume_prove_entries(ap, scope, m)?;
         if let Some(pr) = proof {
-            self.resolve_proof_refs(pr, scope, m)?;
+            scope.extend(added);
+            self.resolve_proof(pr, scope, m)?;
         }
         scope.truncate(mark);
         Ok(())
@@ -941,6 +1049,193 @@ impl Loader {
             self.resolve(def_ref, scope, m)?;
         }
         Ok(())
+    }
+
+    fn resolve_local_inst(&mut self, d: &'static InstNode, scope: &mut Scope, m: &ModuleInfo) -> R<()> {
+        let me = m.name.unwrap();
+        if let Some(prefix) = d.name {
+            self.check_bind(prefix, scope, d.loc, me)?;
+        }
+        if d.inst_defs.get().is_none() {
+            let im = match m.submodules.get(&d.module) {
+                Some(sub) => sub.clone(),
+                None => self.load(d.module, m.name)?,
+            };
+            let substs = self.build_inst_substs(&im, d.module, &d.substs, d.loc, me)?;
+            self.inst_targets.insert(d as *const InstNode as usize, im.clone());
+            let mut idefs: Vec<&'static Def> = vec![];
+            for (nm, sym) in &im.exports.items {
+                if let Sym::Def(sd) = sym {
+                    let mut params = d.params.clone();
+                    params.extend(sd.params.iter().cloned());
+                    let dname = match d.name {
+                        Some(p) => name(&format!("{}!{}", p, nm)),
+                        None => *nm,
+                    };
+                    let mut def = Def::new(dname, params, None, me, true, sd.loc);
+                    def.inst = Some(Inst { orig: sd, substs: substs.clone(), nparams: d.params.len(), env_cache: RefCell::new(None) });
+                    idefs.push(leak(def));
+                }
+            }
+            let _ = d.inst_substs.set(substs);
+            let _ = d.inst_defs.set(idefs);
+        }
+        let s = scope.len();
+        for p in &d.params {
+            if d.name == Some(p.name) {
+                return sem_err(format!("Operator {} already defined or declared.", p.name), Some(d.loc), me);
+            }
+            self.check_bind(p.name, scope, d.loc, me)?;
+            scope.push(ScopeEntry::param(p));
+        }
+        for x in d.inst_substs.get().unwrap().iter() {
+            self.resolve_arg(x.e, ExpectedArg::Exact(x.arity), scope, m)?;
+        }
+        scope.truncate(s);
+        if let Some(prefix) = d.name {
+            scope.push(ScopeEntry {
+                name: prefix,
+                used: false,
+                ld: None,
+                arity: 0,
+                let_def: None,
+                inst_def: None,
+                is_inst_prefix: true,
+            });
+        }
+        for def in d.inst_defs.get().unwrap() {
+            scope.push(ScopeEntry {
+                name: def.name,
+                used: false,
+                ld: None,
+                arity: def.params.len(),
+                let_def: None,
+                inst_def: Some(*def),
+                is_inst_prefix: false,
+            });
+        }
+        Ok(())
+    }
+
+    fn resolve_proof(&mut self, proof: &'static Proof, scope: &mut Scope, m: &ModuleInfo) -> R<()> {
+        let me = m.name.unwrap();
+        match proof {
+            Proof::Empty => Ok(()),
+            Proof::Leaf(refs) => self.resolve_proof_refs(refs, scope, m),
+            Proof::Steps(steps) => {
+                let mark = scope.len();
+                let res: R<()> = (|| {
+                    let mut has_prev_expr = false;
+                    for step in steps {
+                        match step {
+                            ProofStep::Qed(p) => {
+                                self.resolve_proof(p, scope, m)?;
+                                has_prev_expr = false;
+                            }
+                            ProofStep::UseHide(refs) => {
+                                self.resolve_proof_refs(refs, scope, m)?;
+                            }
+                            ProofStep::Have(e) => {
+                                self.resolve(e, scope, m)?;
+                                has_prev_expr = true;
+                            }
+                            ProofStep::Witness(es) => {
+                                for e in es {
+                                    self.resolve(e, scope, m)?;
+                                }
+                                has_prev_expr = false;
+                            }
+                            ProofStep::Take(bounds, loc) => {
+                                self.resolve_bounds(bounds, scope, m)?;
+                                for b in bounds {
+                                    self.push_bound_checked(scope, b, *loc, me)?;
+                                }
+                                has_prev_expr = false;
+                            }
+                            ProofStep::Pick { bounds, body, proof: sub, loc } => {
+                                self.resolve_bounds(bounds, scope, m)?;
+                                let bmark = scope.len();
+                                for b in bounds {
+                                    self.push_bound_checked(scope, b, *loc, me)?;
+                                }
+                                self.resolve(body, scope, m)?;
+                                scope.truncate(bmark);
+                                self.resolve_proof(sub, scope, m)?;
+                                for b in bounds {
+                                    self.push_bound_checked(scope, b, *loc, me)?;
+                                }
+                                has_prev_expr = false;
+                            }
+                            ProofStep::Case { expr, proof: sub } | ProofStep::SufficesExpr { expr, proof: sub } => {
+                                self.resolve(expr, scope, m)?;
+                                self.resolve_proof(sub, scope, m)?;
+                                has_prev_expr = true;
+                            }
+                            ProofStep::Expr { expr, proof: sub } => {
+                                // TLA+2 proof-step `@` refers to the RHS of a preceding step expression.
+                                if has_prev_expr {
+                                    self.except_val_depth += 1;
+                                }
+                                let r = self.resolve(expr, scope, m);
+                                if has_prev_expr {
+                                    self.except_val_depth -= 1;
+                                }
+                                r?;
+                                self.resolve_proof(sub, scope, m)?;
+                                has_prev_expr = true;
+                            }
+                            ProofStep::SufficesAp { ap, proof: sub } => {
+                                let added = self.resolve_assume_prove_entries(ap, scope, m)?;
+                                self.resolve_proof(sub, scope, m)?;
+                                scope.extend(added);
+                            }
+                            ProofStep::AssumeProve { ap, proof: sub } => {
+                                self.resolve_assume_prove(ap, Some(sub), scope, m)?;
+                            }
+                            ProofStep::Define(defs) => {
+                                for ld in defs {
+                                    match ld {
+                                        LetDef::Def(d) => {
+                                            self.check_bind(d.name, scope, d.loc, me)?;
+                                            let s = scope.len();
+                                            for p in &d.params {
+                                                if p.name == d.name {
+                                                    return sem_err(format!("Operator {} already defined or declared.", d.name), Some(d.loc), me);
+                                                }
+                                                self.check_bind(p.name, scope, d.loc, me)?;
+                                                scope.push(ScopeEntry::param(p));
+                                            }
+                                            let o = std::mem::take(&mut self.lab);
+                                            self.resolve(&d.body, scope, m)?;
+                                            self.lab = o;
+                                            scope.truncate(s);
+                                            scope.push(ScopeEntry {
+                                                name: d.name,
+                                                used: false,
+                                                ld: if d.params.is_empty() { Some(LocalDef::Let(d)) } else { None },
+                                                arity: d.params.len(),
+                                                let_def: Some(d),
+                                                inst_def: None,
+                                                is_inst_prefix: false,
+                                            });
+                                        }
+                                        LetDef::Inst(inst) => {
+                                            self.resolve_local_inst(inst, scope, m)?;
+                                        }
+                                    }
+                                }
+                            }
+                            ProofStep::Instance(inst) => {
+                                self.resolve_local_inst(inst, scope, m)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                scope.truncate(mark);
+                res
+            }
+        }
     }
 
     fn check_bind(&self, nm: Name, scope: &[ScopeEntry], loc: Loc, me: Name) -> R<()> {
@@ -982,7 +1277,7 @@ impl Loader {
                 self.resolve(a, scope, m)
             }
             ExpectedArg::Exact(want) => {
-                if let E::App { name: anm, args: aa, sel, r, .. } = &a.e {
+                if let E::App { name: anm, args: aa, r, .. } = &a.e {
                     if aa.is_empty() {
                         a.op_arg.set(true);
                         self.resolve(a, scope, m)?;
@@ -996,11 +1291,6 @@ impl Loader {
                             return sem_err(format!("Expected arity {} but found operator of arity {}.", want, actual), Some(a.loc), me);
                         }
                         return Ok(());
-                    } else if let Some(parts) = sel {
-                        if parts.last().is_some_and(|p| p.nargs == 0) {
-                            a.op_arg.set(true);
-                        }
-                        return self.resolve(a, scope, m);
                     }
                 }
                 if let E::Lambda { params, .. } = &a.e {
@@ -1014,7 +1304,7 @@ impl Loader {
                 sem_err(format!("Expected arity {} but found operator of arity 0.", want), Some(a.loc), me)
             }
             ExpectedArg::AnyOp => {
-                if let E::App { name: anm, args: aa, sel, r, .. } = &a.e {
+                if let E::App { name: anm, args: aa, r, .. } = &a.e {
                     if aa.is_empty() {
                         a.op_arg.set(true);
                         self.resolve(a, scope, m)?;
@@ -1028,11 +1318,6 @@ impl Loader {
                             return sem_err("Expected an operator argument of arity >= 1, but found arity 0.".into(), Some(a.loc), me);
                         }
                         return Ok(());
-                    } else if let Some(parts) = sel {
-                        if parts.last().is_some_and(|p| p.nargs == 0) {
-                            a.op_arg.set(true);
-                        }
-                        return self.resolve(a, scope, m);
                     }
                 }
                 if let E::Lambda { .. } = &a.e {
@@ -1064,6 +1349,8 @@ impl Loader {
             if let Wrap::Label(x, ps) = w {
                 let bad = if self.lab.1.contains(x) {
                     Some(format!("Duplicate label `{}'.", x))
+                } else if let Some(dup) = ps.iter().enumerate().find_map(|(i, p)| ps[..i].contains(p).then_some(*p)) {
+                    Some(format!("Repeated formal parameter {} in label `{}'.", dup, x))
                 } else if let Some(p) = ps.iter().find(|p| !self.lab.0.contains(p)) {
                     Some(format!("Illegal parameter {} of label `{}'.", p, x))
                 } else {
@@ -1445,25 +1732,120 @@ impl Loader {
         }
         Ok(())
     }
+}
+
+fn subst_reaches_inst(e: N, target_substs: &Rc<Vec<InstSubst>>, seen: &mut HashSet<usize>) -> bool {
+    let mut found = false;
+    if let E::App { r, .. } = &e.e {
+        if let Res::Def(d) = r.get() {
+            let d = d.resolved_chain();
+            let id = d as *const Def as usize;
+            if seen.insert(id) {
+                if let Some(inst) = &d.inst {
+                    if Rc::ptr_eq(&inst.substs, target_substs) {
+                        return true;
+                    }
+                    for s in inst.substs.iter() {
+                        if subst_reaches_inst(s.e, target_substs, seen) {
+                            return true;
+                        }
+                    }
+                } else if let Some(body) = d.body.get() {
+                    if subst_reaches_inst(body, target_substs, seen) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    for_children(e, &mut |c| {
+        if !found && subst_reaches_inst(c, target_substs, seen) {
+            found = true;
+        }
+    });
+    found
+}
+
+impl Loader {
+    /// Compositional level of a definition (respecting post-cfg `Def::over` and `Decl::subst` overrides).
+    pub fn compositional_def_level(&self, d0: &'static Def) -> i8 {
+        let d = d0.resolved_chain();
+        if d.builtin.get().is_some() {
+            return 0;
+        }
+        // Fast path: if no cfg overrides exist on any module, Pass 3's converged OpLevelSig is exact.
+        let any_cfg_override = self.modules.values().any(|m| {
+            m.consts.iter().any(|c| c.subst.get().is_some())
+                || m.own_defs.iter().any(|od| od.over.get().is_some())
+        });
+        if !any_cfg_override {
+            if let Some(sig) = d.level_sig.borrow().as_ref() {
+                return sig.base_level;
+            }
+        }
+        self.pass_sig_cache.borrow_mut().clear();
+        let mut ctx = LevelChecker {
+            loader: self,
+            me: d.module,
+            emit_errors: false,
+            max_param: vec![3; d.params.len()],
+            outer_constraints: vec![],
+            ho_calls: vec![],
+            outer_ho_calls: vec![],
+            decl_calls: vec![],
+            local_env: d
+                .params
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| (p.name, LocalLvl::Param { idx, arity: p.arity }))
+                .collect(),
+            except_at: vec![],
+            decl_max: None,
+            mod_decl_calls: None,
+            converging_mod: None,
+            use_cfg_substs: true,
+        };
+        if d.inst.is_some() {
+            let sig = self.sig_of_def_inner(d, None, true);
+            return sig.base_level;
+        }
+        if let Some(body) = d.body.get() {
+            if let Ok(el) = ctx.check_expr(body, 3) {
+                return el.level;
+            }
+        }
+        def_level(d)
+    }
 
     /// Compositional TLA+ SANY level checking (F-52, F-53, F-54).
     fn check_module_levels(
         &self,
         info: &mut ModuleInfo,
-        level_theorems: &[(N, Option<&'static AssumeProveBody>)],
+        level_theorems: &[(N, Option<&'static AssumeProveBody>, &'static Proof)],
+        level_use_hides: &[&'static ProofRefs],
         level_instances: &[LevelInst],
+        level_inst_defs: &[&'static Def],
     ) -> R<()> {
         let me = info.name.unwrap();
         // Seed initial monotone signatures for every own definition in this module.
         for &d in &info.own_defs {
             *d.level_sig.borrow_mut() = Some(OpLevelSig::init(d.params.len()));
         }
-        // Phase A: monotone fixed-point convergence of OpLevelSig and decl_max_level across own_defs.
-        let max_iters = info.own_defs.len() + 12;
+        // Phase A: monotone fixed-point convergence of OpLevelSig, decl_max_level, and decl_calls across own_defs.
+        let max_iters = info.own_defs.len().saturating_mul(4) + 32;
+        let mut converged = false;
         for _ in 0..max_iters {
+            self.pass_sig_cache.borrow_mut().clear();
+            // Pre-warm INSTANCE definitions in source order so chains of INSTANCEs resolve at O(1) recursion depth (N-8).
+            for &id_def in level_inst_defs {
+                let _ = self.sig_of_def_inner(id_def, Some(me), false);
+            }
             let mut changed = false;
             for &d in &info.own_defs {
                 let Some(body) = d.body.get() else { continue };
+                let decl_max_before = info.decl_max_level.len();
+                let decl_max_sum_before: i32 = info.decl_max_level.values().map(|&v| v as i32).sum();
+                let decl_calls_before = info.decl_calls.len();
                 let mut ctx = LevelChecker {
                     loader: self,
                     me,
@@ -1471,6 +1853,8 @@ impl Loader {
                     max_param: vec![3; d.params.len()],
                     outer_constraints: vec![],
                     ho_calls: vec![],
+                    outer_ho_calls: vec![],
+                    decl_calls: vec![],
                     local_env: d
                         .params
                         .iter()
@@ -1479,7 +1863,9 @@ impl Loader {
                         .collect(),
                     except_at: vec![],
                     decl_max: Some(&mut info.decl_max_level),
+                    mod_decl_calls: Some(&mut info.decl_calls),
                     converging_mod: Some(me),
+                    use_cfg_substs: false,
                 };
                 let el = ctx.check_expr(body, 3)?;
                 let mut new_sig = OpLevelSig {
@@ -1487,6 +1873,8 @@ impl Loader {
                     max_param: ctx.max_param,
                     weight: (0..d.params.len()).map(|i| el.params.contains(&i)).collect(),
                     ho_calls: ctx.ho_calls,
+                    decls: el.decls,
+                    decl_calls: ctx.decl_calls,
                 };
                 new_sig.ho_calls.dedup();
                 let mut slot = d.level_sig.borrow_mut();
@@ -1498,12 +1886,31 @@ impl Loader {
                     *slot = Some(new_sig);
                     changed = true;
                 }
+                let decl_max_sum_after: i32 = info.decl_max_level.values().map(|&v| v as i32).sum();
+                if info.decl_max_level.len() != decl_max_before
+                    || decl_max_sum_after != decl_max_sum_before
+                    || info.decl_calls.len() != decl_calls_before
+                {
+                    changed = true;
+                }
             }
             if !changed {
+                converged = true;
                 break;
             }
         }
+        if !converged {
+            return sem_err(
+                format!("Level checking failed to converge after {} iterations in module {}.", max_iters, me),
+                None,
+                me,
+            );
+        }
         // Phase B: strict validation pass with converged signatures.
+        self.pass_sig_cache.borrow_mut().clear();
+        for &id_def in level_inst_defs {
+            let _ = self.sig_of_def_inner(id_def, None, false);
+        }
         for &d in &info.own_defs {
             let Some(body) = d.body.get() else { continue };
             let mut ctx = LevelChecker {
@@ -1513,6 +1920,8 @@ impl Loader {
                 max_param: vec![3; d.params.len()],
                 outer_constraints: vec![],
                 ho_calls: vec![],
+                outer_ho_calls: vec![],
+                decl_calls: vec![],
                 local_env: d
                     .params
                     .iter()
@@ -1521,7 +1930,9 @@ impl Loader {
                     .collect(),
                 except_at: vec![],
                 decl_max: None,
+                mod_decl_calls: None,
                 converging_mod: None,
+                use_cfg_substs: false,
             };
             ctx.check_expr(body, 3)?;
         }
@@ -1537,10 +1948,14 @@ impl Loader {
                 max_param: vec![],
                 outer_constraints: vec![],
                 ho_calls: vec![],
+                outer_ho_calls: vec![],
+                decl_calls: vec![],
                 local_env: vec![],
                 except_at: vec![],
-                decl_max: None,
+                decl_max: Some(&mut info.decl_max_level),
+                mod_decl_calls: Some(&mut info.decl_calls),
                 converging_mod: None,
+                use_cfg_substs: false,
             };
             let el = ctx.check_expr(a.e, 3)?;
             if el.level > 0 {
@@ -1555,8 +1970,8 @@ impl Loader {
                 );
             }
         }
-        // Check unnamed theorems and ASSUME ... PROVE ... theorems.
-        for &(e, ap) in level_theorems {
+        // Check theorems, ASSUME ... PROVE ... theorems, and their proofs (R-19 / F-49).
+        for &(e, ap, proof) in level_theorems {
             let mut ctx = LevelChecker {
                 loader: self,
                 me,
@@ -1564,18 +1979,43 @@ impl Loader {
                 max_param: vec![],
                 outer_constraints: vec![],
                 ho_calls: vec![],
+                outer_ho_calls: vec![],
+                decl_calls: vec![],
                 local_env: vec![],
                 except_at: vec![],
                 decl_max: None,
+                mod_decl_calls: None,
                 converging_mod: None,
+                use_cfg_substs: false,
             };
             if let Some(ap_body) = ap {
-                ctx.check_assume_prove(ap_body)?;
+                ctx.check_assume_prove_with_proof(ap_body, Some(proof))?;
             } else {
                 ctx.check_expr(e, 3)?;
+                ctx.check_proof(proof)?;
             }
         }
-        // Check top-level INSTANCE ... WITH substitutions (F-48 / F-53 / F-54).
+        // Check top-level USE / HIDE expressions.
+        for &refs in level_use_hides {
+            let mut ctx = LevelChecker {
+                loader: self,
+                me,
+                emit_errors: true,
+                max_param: vec![],
+                outer_constraints: vec![],
+                ho_calls: vec![],
+                outer_ho_calls: vec![],
+                decl_calls: vec![],
+                local_env: vec![],
+                except_at: vec![],
+                decl_max: None,
+                mod_decl_calls: None,
+                converging_mod: None,
+                use_cfg_substs: false,
+            };
+            ctx.check_proof_refs(refs)?;
+        }
+        // Check top-level INSTANCE ... WITH substitutions (F-48 / F-53 / F-54 / R-18).
         for (u, substs, target_mod) in level_instances {
             let mut ctx = LevelChecker {
                 loader: self,
@@ -1584,6 +2024,8 @@ impl Loader {
                 max_param: vec![3; u.params.len()],
                 outer_constraints: vec![],
                 ho_calls: vec![],
+                outer_ho_calls: vec![],
+                decl_calls: vec![],
                 local_env: u
                     .params
                     .iter()
@@ -1591,15 +2033,17 @@ impl Loader {
                     .map(|(idx, p)| (p.name, LocalLvl::Param { idx, arity: p.arity }))
                     .collect(),
                 except_at: vec![],
-                decl_max: None,
+                decl_max: Some(&mut info.decl_max_level),
+                mod_decl_calls: Some(&mut info.decl_calls),
                 converging_mod: None,
+                use_cfg_substs: false,
             };
             ctx.check_inst_substs(substs, target_mod, u.loc)?;
         }
         Ok(())
     }
 
-    fn sig_of_def(&self, d0: &'static Def, converging_mod: Option<Name>) -> OpLevelSig {
+    fn sig_of_def_inner(&self, d0: &'static Def, converging_mod: Option<Name>, use_cfg_substs: bool) -> OpLevelSig {
         let d = d0.resolved_chain();
         if d.builtin.get().is_some() {
             let max_p = if matches!(name_str(d.module).as_ref(), "TLC" | "TLCExt" | "_Possible") { 3 } else { 2 };
@@ -1608,13 +2052,23 @@ impl Loader {
                 max_param: vec![max_p; d.params.len()],
                 weight: vec![true; d.params.len()],
                 ho_calls: vec![],
+                decls: vec![],
+                decl_calls: vec![],
             };
         }
-        if let Some(sig) = d.level_sig.borrow().clone() {
+        if !use_cfg_substs {
+            if let Some(sig) = d.level_sig.borrow().clone() {
+                return sig;
+            }
+        }
+        let id = d as *const Def as usize;
+        if let Some(sig) = self.pass_sig_cache.borrow().get(&id).cloned() {
             return sig;
         }
+        // Insert recursion-guard placeholder BEFORE recursing (prevents stack overflow on cyclic INSTANCE / defs; N-4, N-8).
+        self.pass_sig_cache.borrow_mut().insert(id, OpLevelSig::init(d.params.len()));
         if let Some(inst) = &d.inst {
-            let orig_sig = self.sig_of_def(inst.orig, converging_mod);
+            let orig_sig = self.sig_of_def_inner(inst.orig, converging_mod, use_cfg_substs);
             let mut base_level = orig_sig.base_level;
             let mut max_param = vec![3; inst.nparams];
             max_param.extend_from_slice(&orig_sig.max_param);
@@ -1633,18 +2087,16 @@ impl Loader {
                     max_result: hc.max_result,
                 })
                 .collect();
+            let mut sig_decls: Vec<Name> = vec![];
+            let mut sig_decl_calls: Vec<DeclCall> = vec![];
             let refs = decl_refs(inst.orig);
             let refs = refs.borrow().clone();
-            let target_decl_max: Option<&HashMap<Name, i8>> = self
-                .modules
-                .get(&inst.orig.module)
-                .map(|m| &m.decl_max_level);
+            let target_mod = self.modules.get(&inst.orig.module);
+            let target_decl_max: Option<&HashMap<Name, i8>> = target_mod.map(|m| &m.decl_max_level);
+            let mut subst_el_map: HashMap<Name, ExprLvl> = HashMap::new();
             for s in inst.substs.iter() {
-                if s.arity == 0 && refs.contains(&s.name) {
-                    let is_var = self
-                        .modules
-                        .get(&inst.orig.module)
-                        .is_some_and(|m| m.vars.iter().any(|v| v.name == s.name));
+                if s.arity == 0 && (refs.contains(&s.name) || orig_sig.decls.contains(&s.name)) {
+                    let is_var = target_mod.is_some_and(|m| m.vars.iter().any(|v| v.name == s.name));
                     let max_s = if is_var {
                         1
                     } else {
@@ -1657,6 +2109,8 @@ impl Loader {
                         max_param: vec![3; inst.nparams],
                         outer_constraints: vec![],
                         ho_calls: vec![],
+                        outer_ho_calls: vec![],
+                        decl_calls: vec![],
                         local_env: d.params[..inst.nparams]
                             .iter()
                             .enumerate()
@@ -1664,13 +2118,27 @@ impl Loader {
                             .collect(),
                         except_at: vec![],
                         decl_max: None,
+                        mod_decl_calls: None,
                         converging_mod,
+                        use_cfg_substs,
                     };
                     if let Ok(el) = ctx.check_expr(s.e, max_s) {
-                        base_level = base_level.max(el.level);
+                        let contributes_output = orig_sig.decls.contains(&s.name) || is_var;
+                        if contributes_output {
+                            base_level = base_level.max(el.level);
+                            for &dn in &el.decls {
+                                if !sig_decls.contains(&dn) {
+                                    sig_decls.push(dn);
+                                }
+                            }
+                            for &pi in &el.params {
+                                if pi < inst.nparams {
+                                    weight[pi] = true;
+                                }
+                            }
+                        }
                         for &pi in &el.params {
                             if pi < inst.nparams {
-                                weight[pi] = true;
                                 max_param[pi] = max_param[pi].min(max_s);
                             }
                         }
@@ -1682,18 +2150,125 @@ impl Loader {
                                 ho_calls.push(hc);
                             }
                         }
+                        for dc in ctx.decl_calls {
+                            if !sig_decl_calls.contains(&dc) {
+                                sig_decl_calls.push(dc);
+                            }
+                        }
+                        subst_el_map.insert(s.name, el);
                     }
                 }
             }
-            let sig = OpLevelSig { base_level, max_param, weight, ho_calls };
-            if converging_mod != Some(d.module) && converging_mod != Some(inst.orig.module) {
+            for s in inst.substs.iter() {
+                if s.arity > 0
+                    && (refs.contains(&s.name)
+                        || orig_sig.decls.contains(&s.name)
+                        || orig_sig.decl_calls.iter().any(|dc| dc.decl == s.name))
+                {
+                    let mut ctx = LevelChecker {
+                        loader: self,
+                        me: d.module,
+                        emit_errors: false,
+                        max_param: vec![3; inst.nparams],
+                        outer_constraints: vec![],
+                        ho_calls: vec![],
+                        outer_ho_calls: vec![],
+                        decl_calls: vec![],
+                        local_env: d.params[..inst.nparams]
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, p)| (p.name, LocalLvl::Param { idx, arity: p.arity }))
+                            .collect(),
+                        except_at: vec![],
+                        decl_max: None,
+                        mod_decl_calls: None,
+                        converging_mod,
+                        use_cfg_substs,
+                    };
+                    if let Ok((osig, target_opt)) = ctx.op_arg_sig(s.e) {
+                        if orig_sig.decls.contains(&s.name) || orig_sig.decl_calls.iter().any(|dc| dc.decl == s.name) {
+                            base_level = base_level.max(osig.base_level);
+                            for &dn in &osig.decls {
+                                if !sig_decls.contains(&dn) {
+                                    sig_decls.push(dn);
+                                }
+                            }
+                        }
+                        if let Some(target) = target_opt {
+                            for dc in orig_sig.decl_calls.iter().filter(|dc| dc.decl == s.name) {
+                                match target {
+                                    OpTarget::LocalParam(pi) if pi < inst.nparams => {
+                                        let mapped_specs: Vec<(i8, Vec<usize>)> = dc
+                                            .arg_specs
+                                            .iter()
+                                            .map(|(bl, orig_ps, orig_ds)| {
+                                                let mut lv = *bl;
+                                                let mut ps: Vec<usize> = orig_ps.iter().map(|p| p + inst.nparams).collect();
+                                                for dn in orig_ds {
+                                                    if let Some(sel) = subst_el_map.get(dn) {
+                                                        lv = lv.max(sel.level);
+                                                        for &p in &sel.params {
+                                                            if p < inst.nparams && !ps.contains(&p) {
+                                                                ps.push(p);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                (lv, ps)
+                                            })
+                                            .collect();
+                                        let hc = HoCall { param_idx: pi, arg_specs: mapped_specs, max_result: dc.max_result };
+                                        if !ho_calls.contains(&hc) {
+                                            ho_calls.push(hc);
+                                        }
+                                    }
+                                    OpTarget::Decl(outer_dn) => {
+                                        let mapped_specs: Vec<(i8, Vec<usize>, Vec<Name>)> = dc
+                                            .arg_specs
+                                            .iter()
+                                            .map(|(bl, orig_ps, orig_ds)| {
+                                                let mut lv = *bl;
+                                                let mut ps: Vec<usize> = orig_ps.iter().map(|p| p + inst.nparams).collect();
+                                                let mut ds: Vec<Name> = vec![];
+                                                for dn in orig_ds {
+                                                    if let Some(sel) = subst_el_map.get(dn) {
+                                                        lv = lv.max(sel.level);
+                                                        for &p in &sel.params {
+                                                            if p < inst.nparams && !ps.contains(&p) {
+                                                                ps.push(p);
+                                                            }
+                                                        }
+                                                        for &sd in &sel.decls {
+                                                            if !ds.contains(&sd) {
+                                                                ds.push(sd);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                (lv, ps, ds)
+                                            })
+                                            .collect();
+                                        let ndc = DeclCall { decl: outer_dn, arg_specs: mapped_specs, max_result: dc.max_result };
+                                        if !sig_decl_calls.contains(&ndc) {
+                                            sig_decl_calls.push(ndc);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let sig = OpLevelSig { base_level, max_param, weight, ho_calls, decls: sig_decls, decl_calls: sig_decl_calls };
+            self.pass_sig_cache.borrow_mut().insert(id, sig.clone());
+            if !use_cfg_substs && converging_mod != Some(d.module) && converging_mod != Some(inst.orig.module) {
                 *d.level_sig.borrow_mut() = Some(sig.clone());
             }
             return sig;
         }
         if let Some(body) = d.body.get() {
-            // Sub-definition (e.g. from selector `F!1`) or named ASSUME def: compute lazily with recursion guard.
-            *d.level_sig.borrow_mut() = Some(OpLevelSig::init(d.params.len()));
+            // Sub-definition (e.g. from selector `F!1`) or named ASSUME def: compute lazily with pass_sig_cache guard.
             let mut ctx = LevelChecker {
                 loader: self,
                 me: d.module,
@@ -1701,6 +2276,8 @@ impl Loader {
                 max_param: vec![3; d.params.len()],
                 outer_constraints: vec![],
                 ho_calls: vec![],
+                outer_ho_calls: vec![],
+                decl_calls: vec![],
                 local_env: d
                     .params
                     .iter()
@@ -1709,7 +2286,9 @@ impl Loader {
                     .collect(),
                 except_at: vec![],
                 decl_max: None,
+                mod_decl_calls: None,
                 converging_mod,
+                use_cfg_substs,
             };
             let sig = match ctx.check_expr(body, 3) {
                 Ok(el) => OpLevelSig {
@@ -1717,13 +2296,14 @@ impl Loader {
                     max_param: ctx.max_param,
                     weight: (0..d.params.len()).map(|i| el.params.contains(&i)).collect(),
                     ho_calls: ctx.ho_calls,
+                    decls: el.decls,
+                    decl_calls: ctx.decl_calls,
                 },
                 Err(_) => OpLevelSig::init(d.params.len()),
             };
-            if converging_mod != Some(d.module) {
+            self.pass_sig_cache.borrow_mut().insert(id, sig.clone());
+            if !use_cfg_substs && converging_mod != Some(d.module) {
                 *d.level_sig.borrow_mut() = Some(sig.clone());
-            } else {
-                *d.level_sig.borrow_mut() = None;
             }
             return sig;
         }
@@ -1735,7 +2315,7 @@ impl Loader {
 struct ExprLvl {
     level: i8,
     params: Vec<usize>,
-    outer_params: Vec<usize>,
+    outer_params: Vec<(usize, usize)>,
     decls: Vec<Name>,
 }
 
@@ -1768,12 +2348,24 @@ impl ExprLvl {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum OpTarget {
+    LocalParam(usize),
+    OuterParam(usize, usize),
+    Decl(Name),
+}
+
 #[derive(Clone)]
 enum LocalLvl {
     Param { idx: usize, arity: usize },
-    OuterParam { outer_idx: usize, arity: usize },
+    OuterParam { depth: usize, outer_idx: usize, arity: usize },
     Bound(i8),
-    LetDef { sig: OpLevelSig, outer_params: Vec<usize>, outer_decls: Vec<Name> },
+    LetDef {
+        sig: OpLevelSig,
+        outer_params: Vec<(usize, usize)>,
+        outer_decls: Vec<Name>,
+        outer_ho_calls: Vec<OuterHoCall>,
+    },
     InstDef(&'static Def),
 }
 
@@ -1782,12 +2374,16 @@ struct LevelChecker<'a> {
     me: Name,
     emit_errors: bool,
     max_param: Vec<i8>,
-    outer_constraints: Vec<(usize, i8)>,
+    outer_constraints: Vec<(usize, usize, i8)>,
     ho_calls: Vec<HoCall>,
+    outer_ho_calls: Vec<OuterHoCall>,
+    decl_calls: Vec<DeclCall>,
     local_env: Vec<(Name, LocalLvl)>,
     except_at: Vec<ExprLvl>,
     decl_max: Option<&'a mut HashMap<Name, i8>>,
+    mod_decl_calls: Option<&'a mut Vec<DeclCall>>,
     converging_mod: Option<Name>,
+    use_cfg_substs: bool,
 }
 
 fn is_syntactic_k(mut n: N, k: K) -> bool {
@@ -1859,8 +2455,8 @@ impl<'a> LevelChecker<'a> {
                 self.max_param[pi] = self.max_param[pi].min(max_lvl);
             }
         }
-        for &opi in &el.outer_params {
-            self.outer_constraints.push((opi, max_lvl));
+        for &(depth, opi) in &el.outer_params {
+            self.outer_constraints.push((depth, opi, max_lvl));
         }
         if let Some(dm) = self.decl_max.as_deref_mut() {
             for &dn in &el.decls {
@@ -1871,6 +2467,105 @@ impl<'a> LevelChecker<'a> {
             }
         }
         Ok(())
+    }
+
+    fn record_decl_call(&mut self, dc: DeclCall) {
+        if !self.decl_calls.contains(&dc) {
+            self.decl_calls.push(dc.clone());
+        }
+        if let Some(mdc) = self.mod_decl_calls.as_deref_mut() {
+            let ground = DeclCall {
+                decl: dc.decl,
+                arg_specs: dc.arg_specs.into_iter().map(|(l, _, ds)| (l, vec![], ds)).collect(),
+                max_result: dc.max_result,
+            };
+            if !mdc.contains(&ground) {
+                mdc.push(ground);
+            }
+        }
+    }
+
+    fn promote_outer_constraints(&mut self, sub_constraints: Vec<(usize, usize, i8)>) {
+        for (depth, opi, lim) in sub_constraints {
+            if depth <= 1 {
+                if opi < self.max_param.len() {
+                    self.max_param[opi] = self.max_param[opi].min(lim);
+                }
+            } else {
+                self.outer_constraints.push((depth - 1, opi, lim));
+            }
+        }
+    }
+
+    fn promote_outer_ho_calls(&mut self, sub_ohcs: &[OuterHoCall]) {
+        for ohc in sub_ohcs {
+            if ohc.depth <= 1 {
+                let mapped_specs: Vec<(i8, Vec<usize>)> = ohc
+                    .arg_specs
+                    .iter()
+                    .map(|(base_l, _inner_ps, outer_ps, _decls)| {
+                        let mut deps = vec![];
+                        for &(d, idx) in outer_ps {
+                            if d == 1 && !deps.contains(&idx) {
+                                deps.push(idx);
+                            }
+                        }
+                        (*base_l, deps)
+                    })
+                    .collect();
+                let hc = HoCall { param_idx: ohc.outer_idx, arg_specs: mapped_specs, max_result: ohc.max_result };
+                if !self.ho_calls.contains(&hc) {
+                    self.ho_calls.push(hc);
+                }
+            } else {
+                let mapped_specs: Vec<(i8, Vec<usize>, Vec<(usize, usize)>, Vec<Name>)> = ohc
+                    .arg_specs
+                    .iter()
+                    .map(|(base_l, _inner_ps, outer_ps, decls)| {
+                        let mut new_inner = vec![];
+                        let mut new_outer = vec![];
+                        for &(d, idx) in outer_ps {
+                            if d == 1 {
+                                if !new_inner.contains(&idx) {
+                                    new_inner.push(idx);
+                                }
+                            } else if d > 1 && !new_outer.contains(&(d - 1, idx)) {
+                                new_outer.push((d - 1, idx));
+                            }
+                        }
+                        (*base_l, new_inner, new_outer, decls.clone())
+                    })
+                    .collect();
+                let promoted = OuterHoCall {
+                    depth: ohc.depth - 1,
+                    outer_idx: ohc.outer_idx,
+                    arg_specs: mapped_specs,
+                    max_result: ohc.max_result,
+                };
+                if !self.outer_ho_calls.contains(&promoted) {
+                    self.outer_ho_calls.push(promoted);
+                }
+            }
+        }
+    }
+
+    fn build_nested_env(&self, params: &[Param]) -> Vec<(Name, LocalLvl)> {
+        let mut inner_env: Vec<(Name, LocalLvl)> = Vec::with_capacity(self.local_env.len() + params.len());
+        for (nm, lv) in &self.local_env {
+            match lv {
+                LocalLvl::Param { idx, arity } => {
+                    inner_env.push((*nm, LocalLvl::OuterParam { depth: 1, outer_idx: *idx, arity: *arity }));
+                }
+                LocalLvl::OuterParam { depth, outer_idx, arity } => {
+                    inner_env.push((*nm, LocalLvl::OuterParam { depth: *depth + 1, outer_idx: *outer_idx, arity: *arity }));
+                }
+                other => inner_env.push((*nm, other.clone())),
+            }
+        }
+        for (idx, p) in params.iter().enumerate() {
+            inner_env.push((p.name, LocalLvl::Param { idx, arity: p.arity }));
+        }
+        inner_env
     }
 
     fn push_bound_names(&mut self, b: &Bound, lvl: i8) {
@@ -1886,8 +2581,9 @@ impl<'a> LevelChecker<'a> {
         }
     }
 
-    fn check_assume_prove(&mut self, ap: &'static AssumeProveBody) -> R<()> {
+    fn check_assume_prove_entries(&mut self, ap: &'static AssumeProveBody) -> R<Vec<(Name, LocalLvl)>> {
         let mark = self.local_env.len();
+        let mut added = vec![];
         for item in &ap.items {
             match item {
                 AssumeProveItem::Expr(e) => {
@@ -1898,24 +2594,153 @@ impl<'a> LevelChecker<'a> {
                         let sl = self.check_expr(s, 2)?;
                         self.constrain(&sl, 2, s.loc, "NEW domain")?;
                     }
-                    self.local_env.push((param.name, LocalLvl::Bound(*level)));
+                    let entry = (param.name, LocalLvl::Bound(*level));
+                    added.push(entry.clone());
+                    self.local_env.push(entry);
                 }
                 AssumeProveItem::Nested(nested) => {
-                    self.check_assume_prove(nested)?;
+                    self.check_assume_prove_with_proof(nested, None)?;
                 }
             }
         }
         self.check_expr(&ap.prove, 3)?;
         self.local_env.truncate(mark);
+        Ok(added)
+    }
+
+    fn check_assume_prove_with_proof(&mut self, ap: &'static AssumeProveBody, proof: Option<&'static Proof>) -> R<()> {
+        let mark = self.local_env.len();
+        let added = self.check_assume_prove_entries(ap)?;
+        if let Some(pr) = proof {
+            self.local_env.extend(added);
+            self.check_proof(pr)?;
+        }
+        self.local_env.truncate(mark);
+        Ok(())
+    }
+
+    fn check_proof_refs(&mut self, refs: &'static ProofRefs) -> R<()> {
+        for expr in &refs.exprs {
+            self.check_expr(expr, 3)?;
+        }
+        Ok(())
+    }
+
+    fn check_proof(&mut self, proof: &'static Proof) -> R<()> {
+        match proof {
+            Proof::Empty => Ok(()),
+            Proof::Leaf(refs) => self.check_proof_refs(refs),
+            Proof::Steps(steps) => {
+                let mark = self.local_env.len();
+                let res: R<()> = (|| {
+                    for step in steps {
+                        match step {
+                            ProofStep::Qed(p) => self.check_proof(p)?,
+                            ProofStep::UseHide(refs) => self.check_proof_refs(refs)?,
+                            ProofStep::Have(e) => {
+                                self.check_expr(e, 3)?;
+                            }
+                            ProofStep::Witness(es) => {
+                                for e in es {
+                                    self.check_expr(e, 3)?;
+                                }
+                            }
+                            ProofStep::Take(bounds, _) => {
+                                for b in bounds {
+                                    if let Some(s) = &b.set {
+                                        let sl = self.check_expr(s, 2)?;
+                                        self.constrain(&sl, 2, s.loc, "TAKE domain")?;
+                                    }
+                                    self.push_bound_names(b, 0);
+                                }
+                            }
+                            ProofStep::Pick { bounds, body, proof: sub, .. } => {
+                                for b in bounds {
+                                    if let Some(s) = &b.set {
+                                        let sl = self.check_expr(s, 2)?;
+                                        self.constrain(&sl, 2, s.loc, "PICK domain")?;
+                                    }
+                                }
+                                let bmark = self.local_env.len();
+                                for b in bounds {
+                                    self.push_bound_names(b, 0);
+                                }
+                                self.check_expr(body, 3)?;
+                                self.local_env.truncate(bmark);
+                                self.check_proof(sub)?;
+                                for b in bounds {
+                                    self.push_bound_names(b, 0);
+                                }
+                            }
+                            ProofStep::Case { expr, proof: sub }
+                            | ProofStep::SufficesExpr { expr, proof: sub }
+                            | ProofStep::Expr { expr, proof: sub } => {
+                                self.check_expr(expr, 3)?;
+                                self.check_proof(sub)?;
+                            }
+                            ProofStep::SufficesAp { ap, proof: sub } => {
+                                let added = self.check_assume_prove_entries(ap)?;
+                                self.check_proof(sub)?;
+                                self.local_env.extend(added);
+                            }
+                            ProofStep::AssumeProve { ap, proof: sub } => {
+                                self.check_assume_prove_with_proof(ap, Some(sub))?;
+                            }
+                            ProofStep::Define(defs) => {
+                                for d in defs {
+                                    match d {
+                                        LetDef::Def(dn) => {
+                                            let (sig, op, od, ohc) = self.eval_let_def_sig(dn, self.emit_errors)?;
+                                            self.local_env.push((
+                                                dn.name,
+                                                LocalLvl::LetDef { sig, outer_params: op, outer_decls: od, outer_ho_calls: ohc },
+                                            ));
+                                        }
+                                        LetDef::Inst(inst) => {
+                                            self.check_local_inst_step(inst)?;
+                                        }
+                                    }
+                                }
+                            }
+                            ProofStep::Instance(inst) => {
+                                self.check_local_inst_step(inst)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                self.local_env.truncate(mark);
+                res
+            }
+        }
+    }
+
+    fn check_local_inst_step(&mut self, inst: &'static InstNode) -> R<()> {
+        if self.emit_errors {
+            if let (Some(substs), Some(target_mod)) =
+                (inst.inst_substs.get(), self.loader.inst_targets.get(&(inst as *const InstNode as usize)))
+            {
+                let imark = self.local_env.len();
+                for p in &inst.params {
+                    self.local_env.push((p.name, LocalLvl::Bound(0)));
+                }
+                let r = self.check_inst_substs(substs, target_mod, inst.loc);
+                self.local_env.truncate(imark);
+                r?;
+            }
+        }
+        if let Some(idefs) = inst.inst_defs.get() {
+            for &def in idefs {
+                self.local_env.push((def.name, LocalLvl::InstDef(def)));
+            }
+        }
         Ok(())
     }
 
     fn check_inst_substs(&mut self, substs: &[InstSubst], target_mod: &ModuleInfo, loc: Loc) -> R<()> {
+        let mut subst_lvls: HashMap<Name, ExprLvl> = HashMap::new();
         for s in substs {
             if s.arity > 0 {
-                if let E::Lambda { params, body } = &s.e.e {
-                    let _ = self.compute_lambda_sig(params, body, self.emit_errors)?;
-                }
                 continue;
             }
             let is_var = target_mod.vars.iter().any(|v| v.name == s.name);
@@ -1935,23 +2760,112 @@ impl<'a> LevelChecker<'a> {
                 );
             }
             self.constrain(&el, max_lvl, s.e.loc, &name_str(s.name))?;
+            subst_lvls.insert(s.name, el);
+        }
+        for s in substs {
+            if s.arity == 0 {
+                continue;
+            }
+            let (osig, target_opt) = self.op_arg_sig(s.e)?;
+            let decl_max_lim = target_mod.decl_max_level.get(&s.name).copied().unwrap_or(3);
+            if self.emit_errors && osig.base_level > decl_max_lim {
+                return self.lvl_err(
+                    loc,
+                    format!(
+                        "Level error in instantiating module: operator substitution for {} has level {}, maximum allowed is {}.",
+                        s.name, osig.base_level, decl_max_lim
+                    ),
+                );
+            }
+            for dc in target_mod.decl_calls.iter().filter(|dc| dc.decl == s.name) {
+                let effective_max_res = dc.max_result;
+                if self.emit_errors && osig.base_level > effective_max_res {
+                    return self.lvl_err(
+                        loc,
+                        format!(
+                            "Level error in instantiating module: operator substitution for {} has level {}, maximum allowed is {}.",
+                            s.name, osig.base_level, effective_max_res
+                        ),
+                    );
+                }
+                let mut call_args: Vec<ExprLvl> = Vec::with_capacity(dc.arg_specs.len());
+                for (j, (base_l, _, dep_decls)) in dc.arg_specs.iter().enumerate() {
+                    let mut call_al = ExprLvl::fixed(*base_l);
+                    for dn in dep_decls {
+                        if let Some(sel) = subst_lvls.get(dn) {
+                            call_al.merge(sel);
+                        } else if target_mod.vars.iter().any(|v| v.name == *dn) {
+                            call_al.level = call_al.level.max(1);
+                        }
+                    }
+                    let op_mp = osig.max_param.get(j).copied().unwrap_or(3);
+                    if self.emit_errors && call_al.level > op_mp {
+                        return self.lvl_err(
+                            loc,
+                            format!(
+                                "Level error in instantiating module: operator substitution for {} cannot accept argument {} of level {} (maximum allowed is {}).",
+                                s.name,
+                                j + 1,
+                                call_al.level,
+                                op_mp
+                            ),
+                        );
+                    }
+                    self.constrain(&call_al, op_mp, loc, &name_str(s.name))?;
+                    if osig.weight.get(j).copied().unwrap_or(false) {
+                        if self.emit_errors && call_al.level > effective_max_res {
+                            return self.lvl_err(
+                                loc,
+                                format!(
+                                    "Level error in instantiating module: result of {} has level {}, maximum allowed is {}.",
+                                    s.name, call_al.level, effective_max_res
+                                ),
+                            );
+                        }
+                        self.constrain(&call_al, effective_max_res, loc, &name_str(s.name))?;
+                    }
+                    call_args.push(call_al);
+                }
+                if let Some(target) = target_opt {
+                    match target {
+                        OpTarget::LocalParam(pi) => {
+                            let specs: Vec<(i8, Vec<usize>)> = call_args.iter().map(|al| (al.level, al.params.clone())).collect();
+                            let hc = HoCall { param_idx: pi, arg_specs: specs, max_result: effective_max_res };
+                            if !self.ho_calls.contains(&hc) {
+                                self.ho_calls.push(hc);
+                            }
+                        }
+                        OpTarget::OuterParam(depth, outer_idx) => {
+                            let specs = call_args
+                                .iter()
+                                .map(|al| (al.level, al.params.clone(), al.outer_params.clone(), al.decls.clone()))
+                                .collect();
+                            let ohc = OuterHoCall { depth, outer_idx, arg_specs: specs, max_result: effective_max_res };
+                            if !self.outer_ho_calls.contains(&ohc) {
+                                self.outer_ho_calls.push(ohc);
+                            }
+                        }
+                        OpTarget::Decl(outer_dn) => {
+                            let specs = call_args
+                                .iter()
+                                .map(|al| (al.level, al.params.clone(), al.decls.clone()))
+                                .collect();
+                            self.record_decl_call(DeclCall { decl: outer_dn, arg_specs: specs, max_result: effective_max_res });
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
 
-    fn compute_lambda_sig(&mut self, params: &[Param], body: N, emit: bool) -> R<(OpLevelSig, Vec<usize>, Vec<Name>)> {
-        let mut inner_env: Vec<(Name, LocalLvl)> = Vec::with_capacity(self.local_env.len() + params.len());
-        for (nm, lv) in &self.local_env {
-            match lv {
-                LocalLvl::Param { idx, arity } => {
-                    inner_env.push((*nm, LocalLvl::OuterParam { outer_idx: *idx, arity: *arity }));
-                }
-                other => inner_env.push((*nm, other.clone())),
-            }
-        }
-        for (idx, p) in params.iter().enumerate() {
-            inner_env.push((p.name, LocalLvl::Param { idx, arity: p.arity }));
-        }
+    fn compute_lambda_sig(
+        &mut self,
+        params: &[Param],
+        body: N,
+        emit: bool,
+    ) -> R<(OpLevelSig, Vec<(usize, usize)>, Vec<Name>, Vec<OuterHoCall>)> {
+        let inner_env = self.build_nested_env(params);
         let mut sub = LevelChecker {
             loader: self.loader,
             me: self.me,
@@ -1959,50 +2873,94 @@ impl<'a> LevelChecker<'a> {
             max_param: vec![3; params.len()],
             outer_constraints: vec![],
             ho_calls: vec![],
+            outer_ho_calls: vec![],
+            decl_calls: vec![],
             local_env: inner_env,
             except_at: self.except_at.clone(),
-            decl_max: None,
+            decl_max: self.decl_max.as_deref_mut(),
+            mod_decl_calls: self.mod_decl_calls.as_deref_mut(),
             converging_mod: self.converging_mod,
+            use_cfg_substs: self.use_cfg_substs,
         };
         let el = sub.check_expr(body, 3)?;
-        for (opi, lim) in sub.outer_constraints {
-            if opi < self.max_param.len() {
-                self.max_param[opi] = self.max_param[opi].min(lim);
-            }
-        }
+        let sub_outer_constraints = sub.outer_constraints;
+        let sub_outer_ho_calls = sub.outer_ho_calls;
+        let sub_decl_calls = sub.decl_calls;
         let sig = OpLevelSig {
             base_level: el.level,
             max_param: sub.max_param,
             weight: (0..params.len()).map(|i| el.params.contains(&i)).collect(),
             ho_calls: sub.ho_calls,
+            decls: el.decls.clone(),
+            decl_calls: sub_decl_calls.clone(),
         };
-        Ok((sig, el.outer_params, el.decls))
+        self.promote_outer_constraints(sub_outer_constraints);
+        self.promote_outer_ho_calls(&sub_outer_ho_calls);
+        for dc in sub_decl_calls {
+            self.record_decl_call(DeclCall {
+                decl: dc.decl,
+                arg_specs: dc.arg_specs.into_iter().map(|(l, _, ds)| (l, vec![], ds)).collect(),
+                max_result: dc.max_result,
+            });
+        }
+        Ok((sig, el.outer_params, el.decls, sub_outer_ho_calls))
     }
 
-    fn op_arg_sig(&mut self, arg: N) -> R<(OpLevelSig, Option<usize>)> {
+    fn op_arg_sig(&mut self, arg: N) -> R<(OpLevelSig, Option<OpTarget>)> {
         if let E::Lambda { params, body } = &arg.e {
-            let (sig, _, _) = self.compute_lambda_sig(params, body, self.emit_errors)?;
+            let (sig, _, _, _) = self.compute_lambda_sig(params, body, self.emit_errors)?;
             return Ok((sig, None));
         }
         if let E::App { name, args, r, .. } = &arg.e {
             if args.is_empty() && arg.op_arg.get() {
                 match r.get() {
-                    Res::Def(d) => return Ok((self.loader.sig_of_def(d, self.converging_mod), None)),
+                    Res::Def(d) => return Ok((self.loader.sig_of_def_inner(d, self.converging_mod, self.use_cfg_substs), None)),
                     Res::Decl(d) => {
+                        if self.use_cfg_substs && !d.is_var {
+                            if let Some(sd) = d.subst.get() {
+                                return Ok((self.loader.sig_of_def_inner(sd, self.converging_mod, true), None));
+                            }
+                        }
                         let ar = if d.is_var { 0 } else { d.arity };
+                        let target = if !d.is_var && ar > 0 { Some(OpTarget::Decl(d.name)) } else { None };
                         return Ok((
-                            OpLevelSig { base_level: if d.is_var { 1 } else { 0 }, max_param: vec![2; ar], weight: vec![true; ar], ho_calls: vec![] },
-                            None,
+                            OpLevelSig {
+                                base_level: if d.is_var { 1 } else { 0 },
+                                max_param: vec![3; ar],
+                                weight: vec![true; ar],
+                                ho_calls: vec![],
+                                decls: vec![d.name],
+                                decl_calls: vec![],
+                            },
+                            target,
                         ));
                     }
                     Res::Local => {
                         if let Some((_, lv)) = self.local_env.iter().rev().find(|(nm, _)| *nm == *name) {
                             match lv {
-                                LocalLvl::Param { idx, arity } => return Ok((OpLevelSig::init(*arity), Some(*idx))),
-                                LocalLvl::OuterParam { arity, .. } => return Ok((OpLevelSig::init(*arity), None)),
+                                LocalLvl::Param { idx, arity } => {
+                                    return Ok((OpLevelSig::init(*arity), Some(OpTarget::LocalParam(*idx))));
+                                }
+                                LocalLvl::OuterParam { depth, outer_idx, arity } => {
+                                    return Ok((OpLevelSig::init(*arity), Some(OpTarget::OuterParam(*depth, *outer_idx))));
+                                }
                                 LocalLvl::LetDef { sig, .. } => return Ok((sig.clone(), None)),
-                                LocalLvl::InstDef(d) => return Ok((self.loader.sig_of_def(d, self.converging_mod), None)),
-                                LocalLvl::Bound(l) => return Ok((OpLevelSig { base_level: *l, max_param: vec![], weight: vec![], ho_calls: vec![] }, None)),
+                                LocalLvl::InstDef(d) => {
+                                    return Ok((self.loader.sig_of_def_inner(d, self.converging_mod, self.use_cfg_substs), None));
+                                }
+                                LocalLvl::Bound(l) => {
+                                    return Ok((
+                                        OpLevelSig {
+                                            base_level: *l,
+                                            max_param: vec![],
+                                            weight: vec![],
+                                            ho_calls: vec![],
+                                            decls: vec![],
+                                            decl_calls: vec![],
+                                        },
+                                        None,
+                                    ));
+                                }
                             }
                         }
                     }
@@ -2022,24 +2980,42 @@ impl<'a> LevelChecker<'a> {
         max_allowed: i8,
         loc: Loc,
         callee_name: &str,
-        outer_params: &[usize],
+        outer_params: &[(usize, usize)],
         outer_decls: &[Name],
+        let_outer_ho_calls: &[OuterHoCall],
     ) -> R<ExprLvl> {
+        let mut out_params = vec![];
+        let mut out_outer_params = vec![];
+        for &(depth, idx) in outer_params {
+            if depth <= 1 {
+                if !out_params.contains(&idx) {
+                    out_params.push(idx);
+                }
+            } else if !out_outer_params.contains(&(depth - 1, idx)) {
+                out_outer_params.push((depth - 1, idx));
+            }
+        }
+        let mut out_decls = outer_decls.to_vec();
+        for &dn in &sig.decls {
+            if !out_decls.contains(&dn) {
+                out_decls.push(dn);
+            }
+        }
         let mut out = ExprLvl {
             level: sig.base_level,
-            params: outer_params.to_vec(),
-            outer_params: vec![],
-            decls: outer_decls.to_vec(),
+            params: out_params,
+            outer_params: out_outer_params,
+            decls: out_decls,
         };
         let mut arg_lvls: Vec<Option<ExprLvl>> = vec![None; args.len()];
-        let mut arg_op_sigs: Vec<Option<(OpLevelSig, Option<usize>)>> = vec![None; args.len()];
+        let mut arg_op_sigs: Vec<Option<(OpLevelSig, Option<OpTarget>)>> = vec![None; args.len()];
         for (i, a) in args.iter().enumerate() {
             if expected_ho(i) {
-                let (osig, outer_op_param) = self.op_arg_sig(a)?;
+                let (osig, target_opt) = self.op_arg_sig(a)?;
                 if osig.base_level > out.level {
                     out.level = osig.base_level;
                 }
-                arg_op_sigs[i] = Some((osig, outer_op_param));
+                arg_op_sigs[i] = Some((osig, target_opt));
             } else {
                 let mp = sig.max_param.get(i).copied().unwrap_or(3);
                 let wt = sig.weight.get(i).copied().unwrap_or(false);
@@ -2053,7 +3029,7 @@ impl<'a> LevelChecker<'a> {
             }
         }
         for hc in &sig.ho_calls {
-            let Some(Some((op_sig, outer_op_param))) = arg_op_sigs.get(hc.param_idx) else {
+            let Some(Some((op_sig, target_opt))) = arg_op_sigs.get(hc.param_idx) else {
                 continue;
             };
             let effective_max_res = hc.max_result.min(max_allowed);
@@ -2069,28 +3045,7 @@ impl<'a> LevelChecker<'a> {
             if op_sig.base_level > out.level {
                 out.level = op_sig.base_level;
             }
-            if let Some(outer_pi) = outer_op_param {
-                let mut mapped_specs = Vec::with_capacity(hc.arg_specs.len());
-                for (base_l, dep_ps) in &hc.arg_specs {
-                    let mut lvl = *base_l;
-                    let mut deps = vec![];
-                    for &dp in dep_ps {
-                        if let Some(Some(al)) = arg_lvls.get(dp) {
-                            lvl = lvl.max(al.level);
-                            for &p in &al.params {
-                                if !deps.contains(&p) {
-                                    deps.push(p);
-                                }
-                            }
-                        }
-                    }
-                    mapped_specs.push((lvl, deps));
-                }
-                let propagated = HoCall { param_idx: *outer_pi, arg_specs: mapped_specs, max_result: effective_max_res };
-                if !self.ho_calls.contains(&propagated) {
-                    self.ho_calls.push(propagated);
-                }
-            }
+            let mut call_args: Vec<ExprLvl> = Vec::with_capacity(hc.arg_specs.len());
             for (j, (base_l, dep_ps)) in hc.arg_specs.iter().enumerate() {
                 let mut call_al = ExprLvl::fixed(*base_l);
                 for &dp in dep_ps {
@@ -2112,22 +3067,118 @@ impl<'a> LevelChecker<'a> {
                     }
                     out.merge(&call_al);
                 }
+                call_args.push(call_al);
             }
-        }
-        if max_allowed < 3 {
-            for &pi in outer_params {
-                if pi < self.max_param.len() {
-                    self.max_param[pi] = self.max_param[pi].min(max_allowed);
-                }
-            }
-            if let Some(dm) = self.decl_max.as_deref_mut() {
-                for &dn in outer_decls {
-                    let entry = dm.entry(dn).or_insert(3);
-                    if max_allowed < *entry {
-                        *entry = max_allowed;
+            if let Some(target) = target_opt {
+                match *target {
+                    OpTarget::LocalParam(outer_pi) => {
+                        let mapped_specs: Vec<(i8, Vec<usize>)> =
+                            call_args.iter().map(|al| (al.level, al.params.clone())).collect();
+                        let propagated = HoCall { param_idx: outer_pi, arg_specs: mapped_specs, max_result: effective_max_res };
+                        if !self.ho_calls.contains(&propagated) {
+                            self.ho_calls.push(propagated);
+                        }
+                    }
+                    OpTarget::OuterParam(depth, outer_idx) => {
+                        let mapped_specs = call_args
+                            .iter()
+                            .map(|al| (al.level, al.params.clone(), al.outer_params.clone(), al.decls.clone()))
+                            .collect();
+                        let propagated = OuterHoCall { depth, outer_idx, arg_specs: mapped_specs, max_result: effective_max_res };
+                        if !self.outer_ho_calls.contains(&propagated) {
+                            self.outer_ho_calls.push(propagated);
+                        }
+                    }
+                    OpTarget::Decl(decl_name) => {
+                        let mapped_specs = call_args
+                            .iter()
+                            .map(|al| (al.level, al.params.clone(), al.decls.clone()))
+                            .collect();
+                        self.record_decl_call(DeclCall { decl: decl_name, arg_specs: mapped_specs, max_result: effective_max_res });
                     }
                 }
             }
+        }
+        // Propagate calls made by a LET definition to enclosing operator parameters (R-21 / R-22).
+        for ohc in let_outer_ho_calls {
+            let result_flows = outer_params.contains(&(ohc.depth, ohc.outer_idx));
+            let effective_max_res = if result_flows { ohc.max_result.min(max_allowed) } else { ohc.max_result };
+            let mut mapped_args: Vec<ExprLvl> = Vec::with_capacity(ohc.arg_specs.len());
+            for (base_l, inner_ps, op_ps, decls) in &ohc.arg_specs {
+                let mut al_acc = ExprLvl {
+                    level: *base_l,
+                    params: vec![],
+                    outer_params: vec![],
+                    decls: decls.clone(),
+                };
+                for &(d, idx) in op_ps {
+                    if d <= 1 {
+                        if !al_acc.params.contains(&idx) {
+                            al_acc.params.push(idx);
+                        }
+                    } else if !al_acc.outer_params.contains(&(d - 1, idx)) {
+                        al_acc.outer_params.push((d - 1, idx));
+                    }
+                }
+                for &dp in inner_ps {
+                    if let Some(Some(al)) = arg_lvls.get(dp) {
+                        al_acc.merge(al);
+                    }
+                }
+                mapped_args.push(al_acc);
+            }
+            if ohc.depth <= 1 {
+                let specs: Vec<(i8, Vec<usize>)> = mapped_args.iter().map(|al| (al.level, al.params.clone())).collect();
+                let propagated = HoCall { param_idx: ohc.outer_idx, arg_specs: specs, max_result: effective_max_res };
+                if !self.ho_calls.contains(&propagated) {
+                    self.ho_calls.push(propagated);
+                }
+            } else {
+                let specs = mapped_args
+                    .iter()
+                    .map(|al| (al.level, al.params.clone(), al.outer_params.clone(), al.decls.clone()))
+                    .collect();
+                let propagated = OuterHoCall {
+                    depth: ohc.depth - 1,
+                    outer_idx: ohc.outer_idx,
+                    arg_specs: specs,
+                    max_result: effective_max_res,
+                };
+                if !self.outer_ho_calls.contains(&propagated) {
+                    self.outer_ho_calls.push(propagated);
+                }
+            }
+        }
+        // Propagate calls made by callee to module CONSTANT operators (R-18).
+        for dc in &sig.decl_calls {
+            let result_flows = sig.decls.contains(&dc.decl);
+            let effective_max_res = if result_flows { dc.max_result.min(max_allowed) } else { dc.max_result };
+            let mut mapped_specs: Vec<(i8, Vec<usize>, Vec<Name>)> = Vec::with_capacity(dc.arg_specs.len());
+            for (base_l, dep_ps, dep_ds) in &dc.arg_specs {
+                let mut lv = *base_l;
+                let mut ps: Vec<usize> = vec![];
+                let mut ds: Vec<Name> = dep_ds.clone();
+                for &dp in dep_ps {
+                    if let Some(Some(al)) = arg_lvls.get(dp) {
+                        lv = lv.max(al.level);
+                        for &p in &al.params {
+                            if !ps.contains(&p) {
+                                ps.push(p);
+                            }
+                        }
+                        for &dn in &al.decls {
+                            if !ds.contains(&dn) {
+                                ds.push(dn);
+                            }
+                        }
+                    }
+                }
+                mapped_specs.push((lv, ps, ds));
+            }
+            self.record_decl_call(DeclCall { decl: dc.decl, arg_specs: mapped_specs, max_result: effective_max_res });
+        }
+        if max_allowed < 3 {
+            self.constrain(&out, max_allowed, loc, callee_name)?;
         }
         Ok(out)
     }
@@ -2429,81 +3480,118 @@ impl<'a> LevelChecker<'a> {
                 Ok(ExprLvl::fixed(3))
             }
             E::Lambda { params, body } => {
-                let (sig, _, _) = self.compute_lambda_sig(params, body, self.emit_errors)?;
+                let (sig, _, _, _) = self.compute_lambda_sig(params, body, self.emit_errors)?;
                 Ok(ExprLvl::fixed(sig.base_level))
             }
-            E::Let { defs, body, .. } => {
+            E::Let { defs, recs, body } => {
                 let mark = self.local_env.len();
-                let mut let_def_indices: Vec<(usize, &'static DefNode)> = vec![];
-                for d in defs.iter() {
-                    match d {
-                        LetDef::Def(dn) => {
-                            let env_pos = self.local_env.len();
-                            self.local_env.push((
-                                dn.name,
-                                LocalLvl::LetDef {
-                                    sig: OpLevelSig::init(dn.params.len()),
-                                    outer_params: vec![],
-                                    outer_decls: vec![],
-                                },
-                            ));
-                            let_def_indices.push((env_pos, dn));
-                        }
-                        LetDef::Inst(inst) => {
-                            if let Some(idefs) = inst.inst_defs.get() {
-                                for &def in idefs {
-                                    self.local_env.push((def.name, LocalLvl::InstDef(def)));
-                                }
-                            }
-                        }
-                    }
-                }
-                if !let_def_indices.is_empty() {
-                    let max_let_iters = let_def_indices.len() + 6;
-                    for _ in 0..max_let_iters {
-                        let mut changed = false;
-                        for &(env_pos, dn) in &let_def_indices {
-                            let (sig, op, od) = self.eval_let_def_sig(dn, false)?;
-                            if let LocalLvl::LetDef { sig: cur_sig, outer_params, outer_decls } = &mut self.local_env[env_pos].1 {
-                                if cur_sig.join_from(&sig) {
-                                    changed = true;
-                                }
-                                for p in op {
-                                    if !outer_params.contains(&p) {
-                                        outer_params.push(p);
-                                        changed = true;
-                                    }
-                                }
-                                for dd in od {
-                                    if !outer_decls.contains(&dd) {
-                                        outer_decls.push(dd);
-                                        changed = true;
-                                    }
-                                }
-                            }
-                        }
-                        if !changed {
-                            break;
-                        }
-                    }
-                }
-                if self.emit_errors {
+                if recs.is_empty() {
+                    // Non-recursive LET: definitions only reference earlier definitions (F-47),
+                    // so a single linear pass avoids exponential re-checking on nested LETs (N-8).
                     for d in defs.iter() {
                         match d {
                             LetDef::Def(dn) => {
-                                let _ = self.eval_let_def_sig(dn, true)?;
+                                let (sig, op, od, ohc) = self.eval_let_def_sig(dn, self.emit_errors)?;
+                                self.local_env.push((
+                                    dn.name,
+                                    LocalLvl::LetDef { sig, outer_params: op, outer_decls: od, outer_ho_calls: ohc },
+                                ));
                             }
                             LetDef::Inst(inst) => {
-                                if let (Some(substs), Some(target_mod)) =
-                                    (inst.inst_substs.get(), self.loader.inst_targets.get(&(inst as *const InstNode as usize)))
-                                {
-                                    let imark = self.local_env.len();
-                                    for p in &inst.params {
-                                        self.local_env.push((p.name, LocalLvl::Bound(0)));
+                                self.check_local_inst_step(inst)?;
+                            }
+                        }
+                    }
+                } else {
+                    let mut let_def_indices: Vec<(usize, &'static DefNode)> = vec![];
+                    for d in defs.iter() {
+                        match d {
+                            LetDef::Def(dn) => {
+                                let env_pos = self.local_env.len();
+                                self.local_env.push((
+                                    dn.name,
+                                    LocalLvl::LetDef {
+                                        sig: OpLevelSig::init(dn.params.len()),
+                                        outer_params: vec![],
+                                        outer_decls: vec![],
+                                        outer_ho_calls: vec![],
+                                    },
+                                ));
+                                let_def_indices.push((env_pos, dn));
+                            }
+                            LetDef::Inst(inst) => {
+                                if let Some(idefs) = inst.inst_defs.get() {
+                                    for &def in idefs {
+                                        self.local_env.push((def.name, LocalLvl::InstDef(def)));
                                     }
-                                    let r = self.check_inst_substs(substs, target_mod, inst.loc);
-                                    self.local_env.truncate(imark);
-                                    r?;
+                                }
+                            }
+                        }
+                    }
+                    if !let_def_indices.is_empty() {
+                        let max_let_iters = let_def_indices.len().saturating_mul(4) + 16;
+                        let mut converged = false;
+                        for _ in 0..max_let_iters {
+                            let mut changed = false;
+                            for &(env_pos, dn) in &let_def_indices {
+                                let (sig, op, od, ohc) = self.eval_let_def_sig(dn, false)?;
+                                if let LocalLvl::LetDef { sig: cur_sig, outer_params, outer_decls, outer_ho_calls } =
+                                    &mut self.local_env[env_pos].1
+                                {
+                                    if cur_sig.join_from(&sig) {
+                                        changed = true;
+                                    }
+                                    for p in op {
+                                        if !outer_params.contains(&p) {
+                                            outer_params.push(p);
+                                            changed = true;
+                                        }
+                                    }
+                                    for dd in od {
+                                        if !outer_decls.contains(&dd) {
+                                            outer_decls.push(dd);
+                                            changed = true;
+                                        }
+                                    }
+                                    for hc in ohc {
+                                        if !outer_ho_calls.contains(&hc) {
+                                            outer_ho_calls.push(hc);
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !changed {
+                                converged = true;
+                                break;
+                            }
+                        }
+                        if !converged {
+                            self.local_env.truncate(mark);
+                            return self.lvl_err(
+                                n.loc,
+                                format!("Level checking of recursive LET failed to converge after {} iterations.", max_let_iters),
+                            );
+                        }
+                    }
+                    if self.emit_errors {
+                        for d in defs.iter() {
+                            match d {
+                                LetDef::Def(dn) => {
+                                    let _ = self.eval_let_def_sig(dn, true)?;
+                                }
+                                LetDef::Inst(inst) => {
+                                    if let (Some(substs), Some(target_mod)) =
+                                        (inst.inst_substs.get(), self.loader.inst_targets.get(&(inst as *const InstNode as usize)))
+                                    {
+                                        let imark = self.local_env.len();
+                                        for p in &inst.params {
+                                            self.local_env.push((p.name, LocalLvl::Bound(0)));
+                                        }
+                                        let r = self.check_inst_substs(substs, target_mod, inst.loc);
+                                        self.local_env.truncate(imark);
+                                        r?;
+                                    }
                                 }
                             }
                         }
@@ -2524,12 +3612,33 @@ impl<'a> LevelChecker<'a> {
                             }
                             return Ok(el);
                         }
-                        let lim = max_allowed.min(2);
+                        if self.use_cfg_substs {
+                            if let Some(sd) = d.subst.get() {
+                                let sig = self.loader.sig_of_def_inner(sd, self.converging_mod, true);
+                                return self.apply_sig(
+                                    &sig,
+                                    &|i| !matches!(expected_def_arg(sd, i), ExpectedArg::Exact(0)),
+                                    args,
+                                    max_allowed,
+                                    n.loc,
+                                    &cname,
+                                    &[],
+                                    &[],
+                                    &[],
+                                );
+                            }
+                        }
                         let mut out = ExprLvl { level: 0, params: vec![], outer_params: vec![], decls: vec![d.name] };
+                        let mut arg_specs: Vec<(i8, Vec<usize>, Vec<Name>)> = Vec::with_capacity(args.len());
                         for a in args {
-                            let al = self.check_expr(a, lim)?;
-                            self.constrain(&al, 2, n.loc, &cname)?;
+                            let al = self.check_expr(a, max_allowed)?;
+                            if d.arity > 0 {
+                                arg_specs.push((al.level, al.params.clone(), al.decls.clone()));
+                            }
                             out.merge(&al);
+                        }
+                        if d.arity > 0 {
+                            self.record_decl_call(DeclCall { decl: d.name, arg_specs, max_result: max_allowed });
                         }
                         if max_allowed < 3 {
                             self.constrain(&out, max_allowed, n.loc, &cname)?;
@@ -2537,7 +3646,7 @@ impl<'a> LevelChecker<'a> {
                         Ok(out)
                     }
                     Res::Def(d) => {
-                        let sig = self.loader.sig_of_def(d, self.converging_mod);
+                        let sig = self.loader.sig_of_def_inner(d, self.converging_mod, self.use_cfg_substs);
                         self.apply_sig(
                             &sig,
                             &|i| !matches!(expected_def_arg(d, i), ExpectedArg::Exact(0)),
@@ -2545,6 +3654,7 @@ impl<'a> LevelChecker<'a> {
                             max_allowed,
                             n.loc,
                             &cname,
+                            &[],
                             &[],
                             &[],
                         )
@@ -2576,22 +3686,33 @@ impl<'a> LevelChecker<'a> {
                                     Ok(out)
                                 }
                             }
-                            Some(LocalLvl::OuterParam { outer_idx, arity }) => {
+                            Some(LocalLvl::OuterParam { depth, outer_idx, arity }) => {
                                 if arity == 0 {
-                                    self.outer_constraints.push((outer_idx, max_allowed));
-                                    Ok(ExprLvl { level: 0, params: vec![], outer_params: vec![outer_idx], decls: vec![] })
+                                    self.outer_constraints.push((depth, outer_idx, max_allowed));
+                                    Ok(ExprLvl { level: 0, params: vec![], outer_params: vec![(depth, outer_idx)], decls: vec![] })
                                 } else {
-                                    let mut out = ExprLvl { level: 0, params: vec![], outer_params: vec![outer_idx], decls: vec![] };
+                                    let mut specs = Vec::with_capacity(args.len());
+                                    let mut out = ExprLvl {
+                                        level: 0,
+                                        params: vec![],
+                                        outer_params: vec![(depth, outer_idx)],
+                                        decls: vec![],
+                                    };
                                     for a in args {
                                         let al = self.check_expr(a, 3)?;
+                                        specs.push((al.level, al.params.clone(), al.outer_params.clone(), al.decls.clone()));
                                         out.merge(&al);
                                     }
-                                    self.outer_constraints.push((outer_idx, max_allowed));
+                                    let ohc = OuterHoCall { depth, outer_idx, arg_specs: specs, max_result: max_allowed };
+                                    if !self.outer_ho_calls.contains(&ohc) {
+                                        self.outer_ho_calls.push(ohc);
+                                    }
+                                    self.outer_constraints.push((depth, outer_idx, max_allowed));
                                     Ok(out)
                                 }
                             }
                             Some(LocalLvl::Bound(lvl)) => Ok(ExprLvl::fixed(lvl)),
-                            Some(LocalLvl::LetDef { sig, outer_params, outer_decls }) => self.apply_sig(
+                            Some(LocalLvl::LetDef { sig, outer_params, outer_decls, outer_ho_calls }) => self.apply_sig(
                                 &sig,
                                 &|i| args.get(i).is_some_and(|a| matches!(a.e, E::Lambda { .. }) || a.op_arg.get()),
                                 args,
@@ -2600,9 +3721,10 @@ impl<'a> LevelChecker<'a> {
                                 &cname,
                                 &outer_params,
                                 &outer_decls,
+                                &outer_ho_calls,
                             ),
                             Some(LocalLvl::InstDef(d)) => {
-                                let sig = self.loader.sig_of_def(d, self.converging_mod);
+                                let sig = self.loader.sig_of_def_inner(d, self.converging_mod, self.use_cfg_substs);
                                 self.apply_sig(
                                     &sig,
                                     &|i| !matches!(expected_def_arg(d, i), ExpectedArg::Exact(0)),
@@ -2610,6 +3732,7 @@ impl<'a> LevelChecker<'a> {
                                     max_allowed,
                                     n.loc,
                                     &cname,
+                                    &[],
                                     &[],
                                     &[],
                                 )
@@ -2630,31 +3753,12 @@ impl<'a> LevelChecker<'a> {
         }
     }
 
-    fn eval_let_def_sig(&mut self, dn: &'static DefNode, emit: bool) -> R<(OpLevelSig, Vec<usize>, Vec<Name>)> {
-        if dn.params.is_empty() {
-            let prev_emit = self.emit_errors;
-            self.emit_errors = emit;
-            let res = self.check_expr(&dn.body, 3);
-            self.emit_errors = prev_emit;
-            let el = res?;
-            return Ok((
-                OpLevelSig { base_level: el.level, max_param: vec![], weight: vec![], ho_calls: vec![] },
-                el.params,
-                el.decls,
-            ));
-        }
-        let mut inner_env: Vec<(Name, LocalLvl)> = Vec::with_capacity(self.local_env.len() + dn.params.len());
-        for (nm, lv) in &self.local_env {
-            match lv {
-                LocalLvl::Param { idx, arity } => {
-                    inner_env.push((*nm, LocalLvl::OuterParam { outer_idx: *idx, arity: *arity }));
-                }
-                other => inner_env.push((*nm, other.clone())),
-            }
-        }
-        for (idx, p) in dn.params.iter().enumerate() {
-            inner_env.push((p.name, LocalLvl::Param { idx, arity: p.arity }));
-        }
+    fn eval_let_def_sig(
+        &mut self,
+        dn: &'static DefNode,
+        emit: bool,
+    ) -> R<(OpLevelSig, Vec<(usize, usize)>, Vec<Name>, Vec<OuterHoCall>)> {
+        let inner_env = self.build_nested_env(&dn.params);
         let mut sub = LevelChecker {
             loader: self.loader,
             me: self.me,
@@ -2662,24 +3766,37 @@ impl<'a> LevelChecker<'a> {
             max_param: vec![3; dn.params.len()],
             outer_constraints: vec![],
             ho_calls: vec![],
+            outer_ho_calls: vec![],
+            decl_calls: vec![],
             local_env: inner_env,
             except_at: self.except_at.clone(),
-            decl_max: None,
+            decl_max: self.decl_max.as_deref_mut(),
+            mod_decl_calls: self.mod_decl_calls.as_deref_mut(),
             converging_mod: self.converging_mod,
+            use_cfg_substs: self.use_cfg_substs,
         };
         let el = sub.check_expr(&dn.body, 3)?;
-        for (opi, lim) in sub.outer_constraints {
-            if opi < self.max_param.len() {
-                self.max_param[opi] = self.max_param[opi].min(lim);
-            }
-        }
+        let sub_outer_constraints = sub.outer_constraints;
+        let sub_outer_ho_calls = sub.outer_ho_calls;
+        let sub_decl_calls = sub.decl_calls;
         let sig = OpLevelSig {
             base_level: el.level,
             max_param: sub.max_param,
             weight: (0..dn.params.len()).map(|i| el.params.contains(&i)).collect(),
             ho_calls: sub.ho_calls,
+            decls: el.decls.clone(),
+            decl_calls: sub_decl_calls.clone(),
         };
-        Ok((sig, el.outer_params, el.decls))
+        self.promote_outer_constraints(sub_outer_constraints);
+        self.promote_outer_ho_calls(&sub_outer_ho_calls);
+        for dc in sub_decl_calls {
+            self.record_decl_call(DeclCall {
+                decl: dc.decl,
+                arg_specs: dc.arg_specs.into_iter().map(|(l, _, ds)| (l, vec![], ds)).collect(),
+                max_result: dc.max_result,
+            });
+        }
+        Ok((sig, el.outer_params, el.decls, sub_outer_ho_calls))
     }
 }
 
@@ -2902,22 +4019,26 @@ pub fn level_of(n: N) -> i8 {
     let mut stack = Vec::new();
     let mut discovered = Vec::new();
     let mut seen = HashSet::new();
+    let mut let_env = Vec::new();
     let mut saw_cycle = false;
-    let l = level_of_inner(n, &mut stack, &mut discovered, &mut seen, None, &mut saw_cycle, true);
+    let l = level_of_inner(n, &mut stack, &mut discovered, &mut seen, None, &mut let_env, &mut saw_cycle, true);
     n.lvl.set(l);
     l
 }
 
+#[allow(clippy::too_many_arguments)]
 fn level_of_inner(
     n: N,
     stack: &mut Vec<usize>,
     discovered: &mut Vec<&'static Def>,
     seen_disc: &mut HashSet<usize>,
     env: Option<&HashMap<usize, i8>>,
+    let_env: &mut Vec<(Name, i8)>,
     saw_cycle: &mut bool,
     cache_nodes: bool,
 ) -> i8 {
-    if cache_nodes {
+    let allow_cache = cache_nodes && let_env.is_empty();
+    if allow_cache {
         let c = n.lvl.get();
         if c >= 0 {
             return c;
@@ -2926,7 +4047,7 @@ fn level_of_inner(
     let mut l: i8 = 0;
     macro_rules! up {
         ($x:expr) => {{
-            let v = level_of_inner($x, stack, discovered, seen_disc, env, saw_cycle, cache_nodes);
+            let v = level_of_inner($x, stack, discovered, seen_disc, env, let_env, saw_cycle, cache_nodes);
             if v > l {
                 l = v;
             }
@@ -2934,21 +4055,43 @@ fn level_of_inner(
     }
     match &n.e {
         E::Num(_) | E::Str(..) | E::Bool(_) | E::At | E::StepRef | E::AssumeProve => {}
-        E::App { args, r, .. } => {
+        E::App { name, args, r, .. } => {
+            let mut sig_opt: Option<OpLevelSig> = None;
             match r.get() {
                 Res::Decl(d) => {
                     if d.is_var {
                         l = 1;
                     } else if let Some(s) = d.subst.get() {
-                        l = def_level_inner(s, stack, discovered, seen_disc, env, saw_cycle);
+                        let rs = s.resolved_chain();
+                        l = def_level_inner(rs, stack, discovered, seen_disc, env, saw_cycle);
+                        sig_opt = rs.level_sig.borrow().clone();
                     }
                 }
-                Res::Def(d) => l = def_level_inner(d, stack, discovered, seen_disc, env, saw_cycle),
-                _ => {}
+                Res::Def(d) => {
+                    let rd = d.resolved_chain();
+                    l = def_level_inner(rd, stack, discovered, seen_disc, env, saw_cycle);
+                    sig_opt = rd.level_sig.borrow().clone();
+                }
+                Res::Local => {
+                    if let Some(&lv) = let_env.iter().rev().find(|(nm, _)| *nm == *name).map(|(_, v)| v) {
+                        l = lv;
+                    }
+                }
+                Res::None => {}
             }
             for (i, a) in args.iter().enumerate() {
+                // Respect compositional Pass 3 parameter weight so unused arguments (e.g. Keep(x) == TRUE)
+                // do not inflate expression level (R-20).
+                if let Some(sig) = &sig_opt {
+                    if i < sig.weight.len()
+                        && !sig.weight[i]
+                        && !sig.ho_calls.iter().any(|hc| hc.param_idx == i)
+                    {
+                        continue;
+                    }
+                }
                 // an action argument that the operator only uses under ENABLED contributes state level
-                let av = level_of_inner(a, stack, discovered, seen_disc, env, saw_cycle, cache_nodes);
+                let av = level_of_inner(a, stack, discovered, seen_disc, env, let_env, saw_cycle, cache_nodes);
                 let only_enabled = av == 2 && l < 2 && matches!(r.get(), Res::Def(d) if param_only_enabled(d, i));
                 if only_enabled {
                     if l < 1 {
@@ -2999,13 +4142,60 @@ fn level_of_inner(
             up!(pred);
         }
         E::Lambda { body, .. } => up!(body),
-        E::Let { defs, body, .. } => {
-            for d in defs.iter() {
-                if let LetDef::Def(d) = d {
-                    up!(&d.body);
+        E::Let { defs, recs, body } => {
+            let mark = let_env.len();
+            if recs.is_empty() {
+                for d in defs.iter() {
+                    match d {
+                        LetDef::Def(dn) => {
+                            let lv = level_of_inner(&dn.body, stack, discovered, seen_disc, env, let_env, saw_cycle, false);
+                            let_env.push((dn.name, lv));
+                        }
+                        LetDef::Inst(inst) => {
+                            if let Some(idefs) = inst.inst_defs.get() {
+                                for &def in idefs {
+                                    let lv = def_level_inner(def, stack, discovered, seen_disc, env, saw_cycle);
+                                    let_env.push((def.name, lv));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut slots: Vec<(usize, &'static DefNode)> = vec![];
+                for d in defs.iter() {
+                    match d {
+                        LetDef::Def(dn) => {
+                            let pos = let_env.len();
+                            let_env.push((dn.name, 0));
+                            slots.push((pos, dn));
+                        }
+                        LetDef::Inst(inst) => {
+                            if let Some(idefs) = inst.inst_defs.get() {
+                                for &def in idefs {
+                                    let lv = def_level_inner(def, stack, discovered, seen_disc, env, saw_cycle);
+                                    let_env.push((def.name, lv));
+                                }
+                            }
+                        }
+                    }
+                }
+                for _ in 0..slots.len().saturating_mul(4) + 4 {
+                    let mut changed = false;
+                    for &(pos, dn) in &slots {
+                        let lv = level_of_inner(&dn.body, stack, discovered, seen_disc, env, let_env, saw_cycle, false);
+                        if lv > let_env[pos].1 {
+                            let_env[pos].1 = lv;
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
                 }
             }
             up!(body);
+            let_env.truncate(mark);
         }
         E::Case { arms, other } => {
             for (c, e) in arms {
@@ -3038,7 +4228,7 @@ fn level_of_inner(
         }
         E::Dot { e, .. } => up!(e),
     }
-    if cache_nodes && !*saw_cycle && stack.is_empty() {
+    if allow_cache && !*saw_cycle && stack.is_empty() {
         n.lvl.set(l);
     }
     l
@@ -3053,17 +4243,23 @@ fn def_level_body(
     saw_cycle: &mut bool,
 ) -> i8 {
     let mut l = 0;
+    let mut let_env = Vec::new();
     if let Some(inst) = &d.inst {
         l = def_level_inner(inst.orig, stack, discovered, seen_disc, env, saw_cycle);
         let refs = decl_refs(inst.orig);
         let refs = refs.borrow().clone();
+        let orig_sig = inst.orig.level_sig.borrow().clone();
         for s in inst.substs.iter() {
-            if refs.contains(&s.name) {
-                l = l.max(level_of_inner(s.e, stack, discovered, seen_disc, env, saw_cycle, false));
+            let affects = match &orig_sig {
+                Some(sig) => sig.decls.contains(&s.name),
+                None => refs.contains(&s.name),
+            };
+            if affects || (s.arity > 0 && refs.contains(&s.name)) {
+                l = l.max(level_of_inner(s.e, stack, discovered, seen_disc, env, &mut let_env, saw_cycle, false));
             }
         }
     } else if let Some(b) = d.body.get() {
-        l = level_of_inner(b, stack, discovered, seen_disc, env, saw_cycle, false);
+        l = level_of_inner(b, stack, discovered, seen_disc, env, &mut let_env, saw_cycle, false);
     }
     l
 }
@@ -3149,42 +4345,138 @@ pub fn def_level(d: &'static Def) -> i8 {
 }
 
 /// Names of CONSTANT/VARIABLE declarations a definition (transitively) depends on.
-pub fn decl_refs(d: &'static Def) -> Rc<RefCell<HashSet<Name>>> {
+/// Uses monotone least-fixed-point convergence across cycles so mutually recursive definitions
+/// never cache an understated reference set (N-2).
+pub fn decl_refs(d0: &'static Def) -> Rc<RefCell<HashSet<Name>>> {
+    let d = d0.resolved_chain();
     if let Some(r) = d.refs.borrow().as_ref() {
         return r.clone();
     }
-    let out = Rc::new(RefCell::new(HashSet::new()));
-    *d.refs.borrow_mut() = Some(out.clone());
+    let mut stack = Vec::new();
+    let mut discovered = Vec::new();
+    let mut seen = HashSet::new();
+    let mut saw_cycle = false;
+    let set = decl_refs_inner(d, &mut stack, &mut discovered, &mut seen, None, &mut saw_cycle);
+    if let Some(r) = d.refs.borrow().as_ref() {
+        return r.clone();
+    }
+    Rc::new(RefCell::new(set))
+}
+
+fn decl_refs_body(
+    d: &'static Def,
+    stack: &mut Vec<usize>,
+    discovered: &mut Vec<&'static Def>,
+    seen_disc: &mut HashSet<usize>,
+    env: Option<&HashMap<usize, HashSet<Name>>>,
+    saw_cycle: &mut bool,
+) -> HashSet<Name> {
+    let mut out = HashSet::new();
     if let Some(inst) = &d.inst {
-        let inner = decl_refs(inst.orig).borrow().clone();
+        let inner = decl_refs_inner(inst.orig, stack, discovered, seen_disc, env, saw_cycle);
         for s in inst.substs.iter() {
             if inner.contains(&s.name) {
-                collect_refs(s.e, &out);
+                collect_refs_inner(s.e, &mut out, stack, discovered, seen_disc, env, saw_cycle);
             }
         }
     } else if let Some(b) = d.body.get() {
-        collect_refs(b, &out);
+        collect_refs_inner(b, &mut out, stack, discovered, seen_disc, env, saw_cycle);
     }
     out
 }
 
-fn collect_refs(n: N, out: &Rc<RefCell<HashSet<Name>>>) {
+fn decl_refs_inner(
+    d0: &'static Def,
+    stack: &mut Vec<usize>,
+    discovered: &mut Vec<&'static Def>,
+    seen_disc: &mut HashSet<usize>,
+    env: Option<&HashMap<usize, HashSet<Name>>>,
+    saw_cycle: &mut bool,
+) -> HashSet<Name> {
+    let d = d0.resolved_chain();
+    if let Some(r) = d.refs.borrow().as_ref() {
+        return r.borrow().clone();
+    }
+    let id = d as *const Def as usize;
+    if let Some(m) = env {
+        if let Some(v) = m.get(&id) {
+            return v.clone();
+        }
+    }
+    if stack.contains(&id) {
+        *saw_cycle = true;
+        return HashSet::new();
+    }
+    let top = stack.is_empty() && env.is_none();
+    if seen_disc.insert(id) {
+        discovered.push(d);
+    }
+    stack.push(id);
+    let mut local_cycle = false;
+    let out = decl_refs_body(d, stack, discovered, seen_disc, env, &mut local_cycle);
+    stack.pop();
+    if local_cycle {
+        *saw_cycle = true;
+    }
+    if !local_cycle {
+        *d.refs.borrow_mut() = Some(Rc::new(RefCell::new(out.clone())));
+        return out;
+    }
+    if top {
+        let pending: Vec<&'static Def> = discovered.iter().copied().filter(|x| x.refs.borrow().is_none()).collect();
+        let mut cur: HashMap<usize, HashSet<Name>> =
+            pending.iter().map(|&x| (x as *const Def as usize, HashSet::new())).collect();
+        loop {
+            let mut changed = false;
+            for &x in &pending {
+                let xid = x as *const Def as usize;
+                let mut d_stack = Vec::new();
+                let mut d_disc = Vec::new();
+                let mut d_seen = HashSet::new();
+                let mut d_cyc = false;
+                let next_set = decl_refs_body(x, &mut d_stack, &mut d_disc, &mut d_seen, Some(&cur), &mut d_cyc);
+                let cur_set = cur.get_mut(&xid).unwrap();
+                for nm in next_set {
+                    if cur_set.insert(nm) {
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for &x in &pending {
+            let xid = x as *const Def as usize;
+            *x.refs.borrow_mut() = Some(Rc::new(RefCell::new(cur[&xid].clone())));
+        }
+        return cur[&id].clone();
+    }
+    out
+}
+
+fn collect_refs_inner(
+    n: N,
+    out: &mut HashSet<Name>,
+    stack: &mut Vec<usize>,
+    discovered: &mut Vec<&'static Def>,
+    seen_disc: &mut HashSet<usize>,
+    env: Option<&HashMap<usize, HashSet<Name>>>,
+    saw_cycle: &mut bool,
+) {
     if let E::App { r, .. } = &n.e {
         match r.get() {
             Res::Def(d) => {
-                let inner = decl_refs(d);
-                if !Rc::ptr_eq(&inner, out) {
-                    let items: Vec<Name> = inner.borrow().iter().copied().collect();
-                    out.borrow_mut().extend(items);
-                }
+                let inner = decl_refs_inner(d, stack, discovered, seen_disc, env, saw_cycle);
+                out.extend(inner);
             }
             Res::Decl(d) => {
-                out.borrow_mut().insert(d.name);
+                out.insert(d.name);
             }
             _ => {}
         }
     }
-    for_children(n, &mut |c| collect_refs(c, out));
+    for_children(n, &mut |c| collect_refs_inner(c, out, stack, discovered, seen_disc, env, saw_cycle));
 }
 
 /// Calls `f` on every direct child expression of `n` (including LET definitions and instance substitutions).
