@@ -540,6 +540,7 @@ struct JvmPropsGuard {
 }
 impl JvmPropsGuard {
     fn enter(props: BTreeMap<String, String>) -> Self {
+        crate::stdlib::set_jvm_props(props.clone());
         let prev = ACTIVE_JVM_PROPS.with(|p| p.replace(props));
         Self { prev }
     }
@@ -547,6 +548,7 @@ impl JvmPropsGuard {
 impl Drop for JvmPropsGuard {
     fn drop(&mut self) {
         let prev = std::mem::take(&mut self.prev);
+        crate::stdlib::set_jvm_props(prev.clone());
         ACTIVE_JVM_PROPS.with(|p| *p.borrow_mut() = prev);
     }
 }
@@ -584,6 +586,9 @@ impl Host for StderrPrintHost {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = s;
+    }
+    fn eprint(&self, s: &str) {
+        self.0.eprint(s);
     }
     fn now_ms(&self) -> f64 {
         self.0.now_ms()
@@ -1017,6 +1022,7 @@ fn run_cli_with_props(argv: &[String], host: HostRef, library_paths: &[String], 
     }
     let _props_guard = JvmPropsGuard::enter(opts.jvm_props.clone());
     let _strict_guard = crate::modules::StrictSanyGuard::enter(opts.strict_sany);
+    let _json_guard = crate::host::JsonModeGuard::enter(opts.json);
     let Opts { spec, config, deadlock, tool, json, workers, lncheck, sim, mut store_file, dump, warnings, .. } = opts;
     if !json {
         for w in &warnings {

@@ -8662,35 +8662,35 @@ mod tests {
             "ProbeInitGuardFcn",
             "---- MODULE ProbeInitGuardFcn ----\nEXTENDS Integers\nVARIABLE f\nTypeOK == f \\in [1..2 -> 0..1]\nInit == (f[1] = 0) /\\ (f \\in [1..2 -> 0..1])\nNext == UNCHANGED f\n====\n",
             "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
-            255,
+            75,
         );
         // 2. Unassigned scalar read via reversed equality `0 = x`
         assert_parity(
             "ProbeInitGuardZero",
             "---- MODULE ProbeInitGuardZero ----\nEXTENDS Integers\nVARIABLE x\nTypeOK == x \\in 0..1\nInit == (0 = x) /\\ (x = 1)\nNext == UNCHANGED x\n====\n",
             "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
-            255,
+            75,
         );
         // 3. Unassigned scalar read inside membership LHS `(x + 0) \in {0}`
         assert_parity(
             "ProbeInitInGuard",
             "---- MODULE ProbeInitInGuard ----\nEXTENDS Integers\nVARIABLE x\nTypeOK == x \\in 0..1\nInit == ((x + 0) \\in {0}) /\\ (x = 1)\nNext == UNCHANGED x\n====\n",
             "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
-            255,
+            75,
         );
         // 4. Unassigned 0-bit singleton variable read after another variable is assigned
         assert_parity(
             "ProbeZeroBitVar",
             "---- MODULE ProbeZeroBitVar ----\nEXTENDS Integers\nVARIABLES a, b\nTypeOK == a \\in {5} /\\ b \\in 0..1\nInit == (b = 1) /\\ (5 = a) /\\ (a \\in {5})\nNext == UNCHANGED <<a, b>>\n====\n",
             "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
-            255,
+            75,
         );
         // 5. Variable assigned on only one branch of Or before guard
         assert_parity(
             "ProbeInitOrPartial",
             "---- MODULE ProbeInitOrPartial ----\nEXTENDS Integers\nVARIABLES x, y\nTypeOK == x \\in 0..1 /\\ y \\in 0..1\nInit == ((x = 1 /\\ y = 1) \\/ (x = 0)) /\\ (0 = y) /\\ (y \\in 0..1)\nNext == UNCHANGED <<x, y>>\n====\n",
             "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
-            255,
+            75,
         );
         // 6. Valid guard AFTER variable is assigned
         assert_parity(
