@@ -364,7 +364,7 @@ impl Events for CliEvents<'_> {
     }
 }
 
-const USAGE: &str = concat!("fasttlc ", env!("CARGO_PKG_VERSION"), " - a TLA+ model checker (TLC-compatible command line)\n\nUsage: fasttlc [options] SPEC[.tla]\n\n  -config FILE        configuration file (default: SPEC.cfg)\n  -deadlock           do not check for deadlock\n  -simulate [num=N][,file=PREFIX]   random simulation: generate N behaviors instead of all states\n                      (without num=N it runs until an error is found; with -json the default is 1000)\n  -depth N            simulation: maximal length of a behavior (default 100)\n  -seed N, -aril N    simulation: seed of the random choices (the same seed repeats the run)\n  -tool               machine-readable output (TLC's -tool message framing)\n  -dump [dot[,actionlabels]] FILE   write the reachable state graph\n  -json               print a single JSON result object instead of TLC-style output\n  -workers N|auto     search with N threads (auto: one per core); the result is the same as with 1\n  -store sqlite:FILE  keep the states found in the SQLite database FILE instead of in memory\n                      (one worker; needs a build with the sqlite feature)\n  -lncheck default|final|off   when temporal properties are checked: during the search and at the\n                      end (default), at the end only (final), never (off)\n  -strict-sany        enforce Java SANY single-pass definition-before-use ordering (exit 150 on forward refs)\n  -fp N, -metadir DIR, ...   accepted for compatibility\n\n       fasttlc conform [options] -trace TRACE SPEC[.tla]\n\n  checks that a recorded run of the real system (JSON Lines) is a behaviour of the spec;\n  exit status 0 conforms, 20 does not conform (see: fasttlc conform -help)\n\nExit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error, 151 config error.\n");
+const USAGE: &str = concat!("fasttlc ", env!("CARGO_PKG_VERSION"), " - a TLA+ model checker (TLC-compatible command line)\n\nUsage: fasttlc [options] SPEC[.tla]\n\n  -config FILE        configuration file (default: SPEC.cfg)\n  -deadlock           do not check for deadlock\n  -simulate [num=N][,file=PREFIX]   random simulation: generate N behaviors instead of all states\n                      (without num=N it runs until an error is found; with -json the default is 1000)\n  -depth N            simulation: maximal length of a behavior (default 100)\n  -seed N, -aril N    simulation: seed of the random choices (the same seed repeats the run)\n  -tool               machine-readable output (TLC's -tool message framing)\n  -dump [dot[,actionlabels]] FILE   write the reachable state graph\n  -json               print a single JSON result object instead of TLC-style output\n  -workers N|auto     search with N threads (auto: one per core); the result is the same as with 1\n  -store sqlite:FILE  keep the states found in the SQLite database FILE instead of in memory\n                      (one worker; needs a build with the sqlite feature)\n  -lncheck default|final|off   when temporal properties are checked: during the search and at the\n                      end (default), at the end only (final), never (off)\n  -strict-sany        enforce Java SANY syntax, shadowing, LET ordering, and arity checks (exit 150)\n  -fp N, -metadir DIR, ...   accepted for compatibility\n\n       fasttlc conform [options] -trace TRACE SPEC[.tla]\n\n  checks that a recorded run of the real system (JSON Lines) is a behaviour of the spec;\n  exit status 0 conforms, 20 does not conform (see: fasttlc conform -help)\n\nExit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error, 151 config error.\n");
 
 /// `-store sqlite:FILE`: the provider that keeps the states in that database.
 #[cfg(feature = "sqlite")]
@@ -1118,6 +1118,7 @@ fn write_dump(model: &Model, checker: &Checker, dump: &Dump, host: &HostRef) -> 
 pub fn run_xml_exporter(argv: &[String], host: HostRef, library_paths: &[String], quiet: bool) -> i32 {
     let mut specs: Vec<String> = vec![];
     let mut libs: Vec<String> = vec![];
+    let mut strict_sany = false;
     let mut i = 0;
     while i < argv.len() {
         if argv[i] == "-I" {
@@ -1125,6 +1126,8 @@ pub fn run_xml_exporter(argv: &[String], host: HostRef, library_paths: &[String]
             if let Some(d) = argv.get(i) {
                 libs.push(d.clone());
             }
+        } else if matches!(argv[i].as_str(), "-strict-sany" | "--strict-sany") {
+            strict_sany = true;
         } else if quiet && matches!(argv[i].as_str(), "-suppressMessages" | "-messagesAsErrors") {
             i += 1;
         } else if !argv[i].starts_with('-') {
@@ -1136,6 +1139,7 @@ pub fn run_xml_exporter(argv: &[String], host: HostRef, library_paths: &[String]
         host.print(if quiet { "At least 1 filename is required.\nTry 'SANY -help' for more information.\n" } else { "Usage: XMLExporter [-o] [-I dir] SPEC\n" });
         return 1;
     }
+    let _strict_guard = crate::modules::StrictSanyGuard::enter(strict_sany);
     // SANY (`quiet`: no XML) checks every file it is given, in order, and stops at the first with an error
     let first = if quiet { 0 } else { specs.len() - 1 };
     for spec in &specs[first..] {

@@ -6,6 +6,8 @@
 
 ![fasttlc live 1:1 conformance audit and Linux x86_64 CI benchmarks vs Base Java TLC 2.20 and Rust everystate 0.4.6](assets/parity_and_benchmark.png)
 
+**Benchmark scope.** The [seven-model benchmark](benchmarks/receipts/stage3_benchmark.json) identifies fasttlc 0.6.0 and everystate 0.4.6 on Linux. The version in the introduction is newer. Five cold launches per cell include startup time. Ratios calculated from median times give geometric means of 16.68× with one worker and 9.64× with automatic workers against everystate. Using rounded per-model ratios reproduces the displayed 16.69× and 9.65×. The [one-worker conformance record](benchmarks/receipts/stage1_conformance.json) includes four skips and 19 differences among 414 official test models. The exact-match claims below apply only to the named checks and subsets.
+
 ## Install
 
 ```bash

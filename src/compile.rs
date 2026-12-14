@@ -717,7 +717,7 @@ fn is_closed_level0_expr(n: N, sc: &Rc<Sc>, allow_closed_let: bool) -> bool {
                 bound.extend(params.iter().map(|p| p.name));
                 closed(body, sc, bound, in_except, allow_closed_let)
             }
-            E::Let { defs, body } => {
+            E::Let { defs, body, .. } => {
                 let mut all = true;
                 for d in defs.iter() {
                     match d {
@@ -930,7 +930,7 @@ fn analyze_self_rec(d: &'static Def, body: N) -> Option<SelfRecInfo> {
                 bound.extend(params.iter().map(|p| p.name));
                 walk(body, d, bound, inv, calls, bad);
             }
-            E::Let { defs, body } => {
+            E::Let { defs, body, .. } => {
                 for ld in defs.iter() {
                     match ld {
                         LetDef::Inst(_) => {
@@ -1060,7 +1060,7 @@ fn single_free_slot(n: N, sc: &Rc<Sc>) -> Option<usize> {
                 bound.extend(params.iter().map(|p| p.name));
                 walk(body, sc, bound, in_except, slot, depth)
             }
-            E::Let { defs, body } => {
+            E::Let { defs, body, .. } => {
                 let mut all = true;
                 for d in defs.iter() {
                     match d {
@@ -1161,7 +1161,7 @@ fn match_set_fold(d: &'static Def, body: N, info: &SelfRecInfo) -> Option<SetFol
         return None;
     }
     let (ld, let_body): (&'static DefNode, N) = match &else_e.e {
-        E::Let { defs, body } if defs.len() == 1 => match &defs[0] {
+        E::Let { defs, body, .. } if defs.len() == 1 => match &defs[0] {
             LetDef::Def(ld) if ld.params.is_empty() => (ld, &**body),
             _ => return None,
         },
@@ -2083,7 +2083,7 @@ impl Comp {
                     }
                 })
             }
-            E::Let { defs, body } => match self.let_scope(defs, sc) {
+            E::Let { defs, body, .. } => match self.let_scope(defs, sc) {
                 Some((inner, clear)) => {
                     let body = self.expr(body, &inner);
                     with_clear(clear, body)
@@ -3630,7 +3630,7 @@ impl Comp {
                     }
                 })
             }
-            E::Let { defs, body } => match self.let_scope(defs, sc) {
+            E::Let { defs, body, .. } => match self.let_scope(defs, sc) {
                 Some((inner, clear)) => {
                     self.top = desc;
                     let body = self.act_inner(body, &inner);
@@ -4870,6 +4870,13 @@ mod tests {
             files.insert(format!("/{name}.cfg"), cfg.as_bytes().to_vec());
             Rc::new(Self { files, out: RefCell::new(String::new()) })
         }
+        fn from_files(entries: &[(&str, &str)]) -> Rc<Self> {
+            let mut files = HashMap::new();
+            for (k, v) in entries {
+                files.insert((*k).to_string(), v.as_bytes().to_vec());
+            }
+            Rc::new(Self { files, out: RefCell::new(String::new()) })
+        }
     }
     impl Host for MemHost {
         fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
@@ -5086,5 +5093,257 @@ Next == x' = x
 "#;
         let (rc_thm, out_thm) = run_with_args("StrictThmFwd", thm_fwd_tla, "INIT Init\nNEXT Next\n", &["--strict-sany"]);
         assert_eq!(rc_thm, 150, "THEOREM forward ref must fail with exit 150 under --strict-sany:\n{out_thm}");
+    }
+
+    fn run_with_files(entries: &[(&str, &str)], argv: &[&str]) -> (i32, String) {
+        let host = MemHost::from_files(entries);
+        let href: HostRef = host.clone();
+        let args: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+        let rc = run_cli(&args, href, &[]);
+        let txt = host.out.borrow().clone();
+        (rc, txt)
+    }
+
+    #[test]
+    fn strict_sany_rejects_symbol_shadowing_and_allows_valid_scopes() {
+        let _guard = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = crate::EnvRestore::capture(&["EVERYSTATE_EVAL", "EVERYSTATE_BITPACK", "FASTTLC_STRICT_SANY"]);
+        std::env::remove_var("FASTTLC_STRICT_SANY");
+
+        let ext_foo = "---- MODULE ExtFoo ----\nFoo == 1\n====\n";
+        let ext_local = "---- MODULE ExtLocal ----\nLOCAL Helper == 1\nLOCAL Helper2 == 1\nPublic == Helper\n====\n";
+        let ext_base = "---- MODULE ExtBase ----\nCommon == 1\n====\n";
+        let ext_m1 = "---- MODULE ExtM1 ----\nEXTENDS ExtBase\nA == Common\n====\n";
+        let ext_m2 = "---- MODULE ExtM2 ----\nEXTENDS ExtBase\nB == Common\n====\n";
+        let ext_var = "---- MODULE ExtVar ----\nVARIABLE k\n====\n";
+        let ext_op = "---- MODULE ExtOp ----\nk == 1\n====\n";
+        let ext_ar1 = "---- MODULE ExtAr1 ----\nF(a) == a\n====\n";
+        let ext_ar2 = "---- MODULE ExtAr2 ----\nF(a, b) == a\n====\n";
+
+        let base_files: &[(&str, &str)] = &[
+            ("/ExtFoo.tla", ext_foo),
+            ("/ExtLocal.tla", ext_local),
+            ("/ExtBase.tla", ext_base),
+            ("/ExtM1.tla", ext_m1),
+            ("/ExtM2.tla", ext_m2),
+            ("/ExtVar.tla", ext_var),
+            ("/ExtOp.tla", ext_op),
+            ("/ExtAr1.tla", ext_ar1),
+            ("/ExtAr2.tla", ext_ar2),
+        ];
+
+        // (name, body, cfg, expected_strict_rc)
+        let cases: &[(&str, &str, &str, i32)] = &[
+            ("LetShadowsVar", "VARIABLE x\nInv == LET x == 0 IN x < 1\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetShadowsConst", "CONSTANT c\nVARIABLE x\nInv == LET c == 0 IN c = 0\nInit == x = 0\nNext == x' = x", "CONSTANT c = 0\nINIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetShadowsOp", "VARIABLE x\nA == 1\nInv == LET A == 2 IN A = 2\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetShadowsExtends", "EXTENDS Naturals\nVARIABLE x\nInv == LET Nat == {0} IN x \\in Nat\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetShadowsBuiltin", "VARIABLE x\nInv == LET BOOLEAN == {0} IN 0 \\in BOOLEAN\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetShadowsParam", "VARIABLE x\nF(a) == LET a == 1 IN a = 1\nInit == x = 0 /\\ F(0)\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("LetShadowsOuterLet", "VARIABLE x\nInv == LET a == 1 IN LET a == 2 IN a = 2\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetShadowsOuterQuant", "VARIABLE x\nInv == \\A a \\in {1} : LET a == 2 IN a = 2\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetDupSameBlock", "VARIABLE x\nInv == LET a == 1\n  a == 2 IN a = 2\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetParamShadowsVar", "VARIABLE x\nInv == LET F(x) == x = 1 IN F(1)\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetParamShadowsSelf", "VARIABLE x\nInv == LET F(F) == F = 1 IN F(1)\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("OpParamShadowsVar", "VARIABLE x\nF(x) == x = 1\nInit == x = 0 /\\ F(1)\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("OpParamShadowsSelf", "VARIABLE x\nF(F) == F = 1\nInit == x = 0 /\\ F(1)\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("OpParamDup", "VARIABLE x\nF(a, a) == a = 1\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("QuantShadowsVar", "VARIABLE x\nInv == \\A x \\in {0} : x = 0\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("QuantShadowsOuterQuant", "VARIABLE x\nInv == \\A a \\in {0} : \\E a \\in {0} : a = 0\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("QuantDupTuple", "VARIABLE x\nInv == \\A <<a, a>> \\in {<<0, 0>>} : a = 0\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("TupleQuantShadow", "VARIABLE y\nInv == \\A <<a, y>> \\in {<<0, 0>>} : a = y\nInit == y = 0\nNext == y' = y", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("ChooseShadowsVar", "VARIABLE x\nInv == (CHOOSE x \\in {0} : x = 0) = 0\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("SetFilterShadowsVar", "VARIABLE x\nInv == {x \\in {0} : x = 0} = {0}\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("SetMapShadowsVar", "VARIABLE x\nInv == {x : x \\in {0}} = {0}\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("FnDefShadowsVar", "VARIABLE x\nInv == [x \\in {0} |-> x][0] = 0\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("RecFnParamShadowsSelf", "VARIABLE x\nf[f \\in {0}] == f\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("RecFnBodyShadowsSelf", "VARIABLE x\nf[a \\in {0}] == \\E f \\in {0} : f = a\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("RecFnDomainRefsSelf", "VARIABLE x\nf[a \\in f] == a\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("LambdaShadowsVar", "VARIABLE x\nApply(F(_), v) == F(v)\nInv == Apply(LAMBDA x : x = 0, 0)\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("TQuantShadowsVar", "VARIABLE x\nP == \\EE x : x = 0\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("BuiltinOpRedef", "VARIABLE x\na \\subseteq b == TRUE\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("SubmoduleShadowsOuterOp", "VARIABLE x\nA == 1\n---- MODULE SubO ----\nA == 2\n====\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("SubmoduleQuantShadowsVar", "VARIABLE x\n---- MODULE SubQ ----\nA == \\A x \\in {0} : x = 0\n====\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("VarThenInstConflict", "VARIABLE Foo\nINSTANCE ExtFoo\nInit == Foo = 0\nNext == Foo' = Foo", "INIT Init\nNEXT Next\n", 150),
+            ("InstThenOpConflict", "VARIABLE x\nINSTANCE ExtFoo\nFoo == 2\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("InstPrefixShadowsVar", "VARIABLE x\nx == INSTANCE ExtFoo\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("OpShadowsInstPrefix", "VARIABLE x\nI == INSTANCE ExtFoo\nI == 1\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("InstPrefixIncomplete", "VARIABLE x\nI == INSTANCE ExtFoo\nInv == I = 1\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("ExtendsKindConflict", "EXTENDS ExtVar, ExtOp\nVARIABLE x\nInit == x = 0 /\\ k = 0\nNext == x' = x /\\ k' = k", "INIT Init\nNEXT Next\n", 150),
+            ("UnnamedTheoremShadowsVar", "VARIABLE x\nTHEOREM \\A x \\in {0} : x = 0\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("UnnamedTheoremFwdRef", "VARIABLE x\nTHEOREM Later\nLater == TRUE\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("AssumeShadowsConst", "CONSTANT c\nVARIABLE x\nASSUME \\A c \\in {0} : c = 0\nInit == x = 0\nNext == x' = x", "CONSTANT c = 0\nINIT Init\nNEXT Next\n", 150),
+            // Positive controls matching Java SANY
+            ("SiblingQuantReuseOk", "VARIABLE x\nInv == (\\A a \\in {0} : a = 0) /\\ (\\E a \\in {0} : a = 0)\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 0),
+            ("SiblingLetParamReuseOk", "VARIABLE x\nInv == LET F(a) == a = 1\n  G(a) == a = 2 IN F(1) /\\ G(2)\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 0),
+            ("QuantBeforeLaterDefOk", "VARIABLE x\nInv == \\A a \\in {0} : a = 0\na == 1\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 0),
+            ("NonRecSelfInBodyQuantOk", "VARIABLE x\nF == \\A F \\in {0} : F = 0\nInit == x = 0 /\\ F\nNext == x' = x", "INIT Init\nNEXT Next\n", 0),
+            ("NonRecSelfInBodyLetOk", "VARIABLE x\nF(a) == LET F == 1 IN F = a\nInit == x = 0 /\\ F(1)\nNext == x' = x", "INIT Init\nNEXT Next\n", 0),
+            ("QuantReuseInOwnDomainOk", "VARIABLE x\nInv == \\A a \\in {a \\in {1} : a = 1} : a = 1\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 0),
+            ("LabelSameNameAsVarOk", "VARIABLE x\nInv == x:: TRUE\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 0),
+            ("OpRefWithUserUnderscoreVarsOk", "VARIABLE _a, _b\nApply(F(_,_), u, v) == F(u, v)\nInv == Apply(/\\, _a = 0, _b = 0)\nInit == _a = 0 /\\ _b = 0\nNext == UNCHANGED <<_a, _b>>", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 0),
+            ("ExtendedLocalNotBlockingOk", "EXTENDS ExtLocal\nVARIABLE x\nHelper == 2\nInv == \\A Helper2 \\in {0} : Helper2 = 0\nInit == x = 0 /\\ Public = 1\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 0),
+            ("DiamondExtendsOk", "EXTENDS ExtM1, ExtM2\nVARIABLE x\nInv == A = 1 /\\ B = 1 /\\ Common = 1\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 0),
+            ("ExtendsArityWarningOk", "EXTENDS ExtAr1, ExtAr2\nVARIABLE x\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 0),
+            ("SubmoduleSameVarDeclOk", "VARIABLE x\n---- MODULE SubV ----\nVARIABLE x\nA == x = 0\n====\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 0),
+            ("OpThenInstSameArityOk", "VARIABLE x\nFoo == 2\nINSTANCE ExtFoo\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 0),
+        ];
+
+        for (name, body, cfg, want) in cases {
+            let src = format!("---- MODULE {name} ----\n{body}\n====\n");
+            let tla_path = format!("/{name}.tla");
+            let cfg_path = format!("/{name}.cfg");
+            let mut files: Vec<(&str, &str)> = base_files.to_vec();
+            files.push((&tla_path, &src));
+            files.push((&cfg_path, cfg));
+            let (rc, out) = run_with_files(&files, &["--strict-sany", "-workers", "1", "-config", &cfg_path, &tla_path]);
+            assert_eq!(rc, *want, "case {name}: expected rc={want}, got rc={rc}:\n{out}");
+        }
+
+        // Verify default mode still permits shadowed LET without leaking strict flag
+        let (rc_def, out_def) = run_with_args(
+            "DefaultShadowOk",
+            "---- MODULE DefaultShadowOk ----\nVARIABLE x\nInv == LET x == 0 IN x = 0\nInit == x = 0\nNext == x' = x\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            &[],
+        );
+        assert_eq!(rc_def, 0, "default mode must remain unaffected:\n{out_def}");
+    }
+
+    #[test]
+    fn strict_sany_enforces_junction_list_indentation() {
+        let _guard = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = crate::EnvRestore::capture(&["EVERYSTATE_EVAL", "EVERYSTATE_BITPACK", "FASTTLC_STRICT_SANY"]);
+        std::env::remove_var("FASTTLC_STRICT_SANY");
+
+        let cases: &[(&str, &str, &str, i32)] = &[
+            ("ParenDedentedCol1", "VARIABLE a, b, c\nOp ==\n  /\\ (a = 1\n/\\ b = 2)\n  /\\ c = 3\nInit == Op\nNext == UNCHANGED <<a, b, c>>", "INIT Init\nNEXT Next\n", 150),
+            ("ParenContAtBulletCol", "VARIABLE a, b, c\nOp ==\n  /\\ (a =\n  1)\n  /\\ b = 2\n  /\\ c = 3\nInit == Op\nNext == UNCHANGED <<a, b, c>>", "INIT Init\nNEXT Next\n", 150),
+            ("ParenNestedBulletAtBulletCol", "VARIABLE a, b, c\nOp ==\n  /\\ (\n  /\\ a = 1\n  /\\ b = 2\n     )\n  /\\ c = 3\nInit == Op\nNext == UNCHANGED <<a, b, c>>", "INIT Init\nNEXT Next\n", 150),
+            ("TupleElemDedented", "VARIABLE a, b, c\nOp ==\n  /\\ a = 1\n  /\\ UNCHANGED <<\n a,\n b,\n c\n     >>\nInit == a = 1 /\\ b = 2 /\\ c = 3\nNext == Op", "INIT Init\nNEXT Next\n", 150),
+            ("LetDefDedented", "VARIABLE a, b\nOp ==\n  /\\ LET\n k == 1\n     IN a = k\n  /\\ b = 2\nInit == Op\nNext == UNCHANGED <<a, b>>", "INIT Init\nNEXT Next\n", 150),
+            ("SetElemDedented", "VARIABLE a, b\nOp ==\n  /\\ a \\in {\n 1, 2\n     }\n  /\\ b = 2\nInit == Op\nNext == UNCHANGED <<a, b>>", "INIT Init\nNEXT Next\n", 150),
+            ("RecFieldDedented", "VARIABLE a, b\nOp ==\n  /\\ a = [\n x |-> 1\n     ]\n  /\\ b = 2\nInit == Op\nNext == UNCHANGED <<a, b>>", "INIT Init\nNEXT Next\n", 150),
+            ("FnArgDedented", "VARIABLE a, b\nF(u, v) == u = v\nOp ==\n  /\\ F(\n a,\n 1\n     )\n  /\\ b = 2\nInit == Op\nNext == UNCHANGED <<a, b>>", "INIT Init\nNEXT Next\n", 150),
+            ("FnAppIdxDedented", "VARIABLE a, b\nf == [i \\in {1} |-> i]\nOp ==\n  /\\ a = f[\n 1\n     ]\n  /\\ b = 2\nInit == Op\nNext == UNCHANGED <<a, b>>", "INIT Init\nNEXT Next\n", 150),
+            ("ExceptDedented", "VARIABLE f, b\nOp ==\n  /\\ f' = [f EXCEPT\n  ![1] = 2\n     ]\n  /\\ b' = b\nInit == f = [i \\in {1} |-> 1] /\\ b = 0\nNext == Op", "INIT Init\nNEXT Next\n", 150),
+            ("SetFilterDedented", "VARIABLE a, b\nOp ==\n  /\\ a \\in {x \\in {1, 2} :\n  x = 1}\n  /\\ b = 2\nInit == Op\nNext == UNCHANGED <<a, b>>", "INIT Init\nNEXT Next\n", 150),
+            ("FnDefDedented", "VARIABLE f, b\nOp ==\n  /\\ f = [x \\in {1} |->\n  x]\n  /\\ b = 2\nInit == Op\nNext == UNCHANGED <<f, b>>", "INIT Init\nNEXT Next\n", 150),
+            ("WfDedented", "VARIABLE a\nStep == a' = a\nSpec ==\n  /\\ a = 0\n  /\\ [][Step]_a\n  /\\ WF_a(\n Step\n     )", "SPECIFICATION Spec\n", 150),
+            ("IfElseDedented", "VARIABLE a, b\nOp ==\n  /\\ IF a = 1\n     THEN b = 1\n  ELSE b = 2\n  /\\ a = 1\nInit == Op\nNext == UNCHANGED <<a, b>>", "INIT Init\nNEXT Next\n", 150),
+            ("CaseArrowDedented", "VARIABLE a, b\nOp ==\n  /\\ CASE a = 1\n  -> b = 1\n     [] OTHER -> b = 2\n  /\\ a = 1\nInit == Op\nNext == UNCHANGED <<a, b>>", "INIT Init\nNEXT Next\n", 150),
+            ("DedentedFirstConjSwallowQuant", "VARIABLE a, b, c\nOp ==\n  /\\ a = 1\n    /\\ \\A s \\in {1} : b = s\n    /\\ ((\\A s \\in {1} : c = s)\n        \\/ a = 1)\n    /\\ UNCHANGED <<a, b, c>>\nInit == a = 1 /\\ b = 1 /\\ c = 1\nNext == Op", "INIT Init\nNEXT Next\n", 150),
+            // Positive controls
+            ("ParenNestedBulletRightOk", "VARIABLE a, b, c\nOp ==\n  /\\ (\n   /\\ a = 1\n   /\\ b = 2\n     )\n  /\\ c = 3\nInit == Op\nNext == UNCHANGED <<a, b, c>>", "INIT Init\nNEXT Next\n", 0),
+            ("ComplexValidJunctionsOk", "VARIABLE a, b, c\nOp ==\n  /\\ (a = 1\n      /\\ b = 2)\n  /\\ \\/ c = 3\n     \\/ c = 4\n  /\\ IF a = 1\n     THEN b = 2\n     ELSE b = 3\n  /\\ LET k == 1\n     IN /\\ a = k\n        /\\ b = 2\n\\* comment at col 1\n  /\\ UNCHANGED <<\n       a, b, c\n     >>\nInit == a = 1 /\\ b = 2 /\\ c = 3\nNext == Op", "INIT Init\nNEXT Next\n", 0),
+        ];
+
+        for (name, body, cfg, want) in cases {
+            let src = format!("---- MODULE {name} ----\n{body}\n====\n");
+            let (rc, out) = run_with_args(name, &src, cfg, &["--strict-sany"]);
+            assert_eq!(rc, *want, "junction case {name}: expected rc={want}, got rc={rc}:\n{out}");
+        }
+    }
+
+    #[test]
+    fn strict_sany_enforces_let_ordering_recursive_and_arity() {
+        let _guard = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = crate::EnvRestore::capture(&["EVERYSTATE_EVAL", "EVERYSTATE_BITPACK", "FASTTLC_STRICT_SANY"]);
+        std::env::remove_var("FASTTLC_STRICT_SANY");
+
+        let ext_m = "---- MODULE ExtM ----\nCONSTANT c\nFoo == c = 1\n====\n";
+        let ext_op_c = "---- MODULE ExtOpC ----\nCONSTANT F(_)\nUse == F(1)\n====\n";
+        let ext_h = "---- MODULE ExtH ----\nG(a) == a = 1\nH(a, b) == a = b\n====\n";
+        let base_files: &[(&str, &str)] = &[("/ExtM.tla", ext_m), ("/ExtOpC.tla", ext_op_c), ("/ExtH.tla", ext_h)];
+
+        let cases: &[(&str, &str, &str, i32)] = &[
+            // LET forward references and RECURSIVE errors
+            ("LetFwdRef", "VARIABLE x\nTypeOK == LET Valid == Later\n  Later == TRUE IN Valid\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT TypeOK\n", 150),
+            ("LetUndeclSelfRec", "EXTENDS Naturals\nVARIABLE x\nInv == LET F(n) == IF n = 0 THEN 0 ELSE F(n - 1) IN F(1) = 0\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetRecArityMismatch", "EXTENDS Naturals\nVARIABLE x\nInv == LET RECURSIVE F(_)\n  F(a, b) == a + b IN F(1, 2) = 3\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetRecMissingDef", "VARIABLE x\nInv == LET RECURSIVE F(_)\n  A == 1 IN A = 1\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetRecDupDef", "VARIABLE x\nInv == LET RECURSIVE F(_)\n  F(n) == n\n  F(n) == n IN F(1) = 1\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetRecDupDecl", "VARIABLE x\nInv == LET RECURSIVE F(_), F(_)\n  F(n) == n IN F(1) = 1\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetRecAfterUse", "VARIABLE x\nInv == LET A == B\n  RECURSIVE B\n  B == TRUE IN A\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetRecWrongLevel", "VARIABLE x\nInv == LET RECURSIVE F(_)\n  G == LET F == 1 IN F\n  F(n) == n IN G = 1 /\\ F(1) = 1\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetNestedFwdRef", "VARIABLE x\nInv == LET Outer == LET A == B\n    B == TRUE IN A IN Outer\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetNestedRefsOuterLater", "VARIABLE x\nInv == LET A == LET X == OuterLater IN X\n  OuterLater == TRUE IN A\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetInTheoremFwdRef", "VARIABLE x\nTHEOREM T == LET A == B\n  B == TRUE IN A\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("LetInAssumeFwdRef", "VARIABLE x\nASSUME LET A == B\n  B == TRUE IN A\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("LetEmptyDefs", "VARIABLE x\nInit == x = (LET IN 0)\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("LetInstFwdRef", "VARIABLE x\nInv == LET I == INSTANCE ExtM WITH c <- Later\n  Later == 1 IN I!Foo\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetInstReusePrefix", "VARIABLE x\nInv == LET I == INSTANCE ExtM WITH c <- 1\n  I == 2 IN I = 2\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("TopRecDupDecl", "VARIABLE x\nRECURSIVE F(_)\nRECURSIVE F(_)\nF(n) == n\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("TopRecAfterDef", "VARIABLE x\nF(n) == n\nRECURSIVE F(_)\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("TopRecThenTheorem", "VARIABLE x\nRECURSIVE F\nTHEOREM F == TRUE\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            // Local and higher-order arity checks
+            ("LetDefArityMismatch", "VARIABLE x\nInv == LET F(a) == a = 1 IN F(1, 2)\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("LetZeroArgCalledWithArg", "VARIABLE x\nInv == LET A == 1 IN A(1)\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("BoundVarCalledAsOp", "VARIABLE x\nInv == \\A a \\in {0} : a(1) = 0\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("FormalParamArityMismatch", "VARIABLE x\nApply(F(_), v) == F(v, v)\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("Pass1ArgOpTo0ArgParam", "VARIABLE x\nFoo(a) == a = 1\nBar(b) == b = 2\nInv == Foo(Bar)\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("Pass2ArgOpTo1ArgParam", "VARIABLE x\nApply(F(_), v) == F(v)\nG(a, b) == a = b\nInv == Apply(G, 1)\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("PassLambdaWrongArity", "VARIABLE x\nApply(F(_), v) == F(v)\nInv == Apply(LAMBDA a, b : a = b, 1)\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("PassLambdaTo0ArgParam", "VARIABLE x\nFoo(a) == a = 1\nInv == Foo(LAMBDA b : b = 1)\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            ("InstWithWrongOpArity", "VARIABLE x\nG(a, b) == a = b\nI == INSTANCE ExtOpC WITH F <- G\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\n", 150),
+            ("LetInstOpWrongArity", "VARIABLE x\nApply(F(_), v) == F(v)\nInv == LET I == INSTANCE ExtH IN Apply(I!H, 1)\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 150),
+            // Positive controls
+            ("LetSeqOk", "EXTENDS Naturals\nVARIABLE x\nTypeOK == LET A == 1\n  B == A + 1 IN B = 2\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT TypeOK\n", 0),
+            ("LetSelfRecOk", "EXTENDS Naturals\nVARIABLE x\nInv == LET RECURSIVE F(_)\n  F(n) == IF n = 0 THEN 0 ELSE F(n - 1) IN F(2) = 0\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 0),
+            ("LetMutualRecOk", "EXTENDS Naturals\nVARIABLE x\nInv == LET RECURSIVE Even(_), Odd(_)\n  Even(n) == IF n = 0 THEN TRUE ELSE Odd(n - 1)\n  Odd(n) == IF n = 0 THEN FALSE ELSE Even(n - 1)\n  IN Even(2)\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 0),
+            ("LetRec0ArityOk", "VARIABLE x\nInv == LET RECURSIVE B\n  A == B\n  B == TRUE IN A\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 0),
+            ("LetRecFnOk", "EXTENDS Naturals\nVARIABLE x\nInv == LET f[n \\in 0..2] == IF n = 0 THEN 1 ELSE n * f[n - 1] IN f[2] = 2\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 0),
+            ("LetInstSeqOk", "VARIABLE x\nInv == LET Earlier == 1\n  I == INSTANCE ExtM WITH c <- Earlier IN I!Foo\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 0),
+            ("LetInstOpRightArityOk", "VARIABLE x\nApply(F(_), v) == F(v)\nInv == LET I == INSTANCE ExtH IN Apply(I!G, 1)\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 0),
+            ("SortAndSelectSeqOk", "EXTENDS Naturals, Sequences, TLC\nVARIABLE x\nIsPos(n) == n > 0\nInv == SortSeq(<<2, 1>>, <) = <<1, 2>> /\\ SelectSeq(<<0, 1, 2>>, IsPos) = <<1, 2>>\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 0),
+            ("InstWithRightOpArityOk", "VARIABLE x\nG(a) == a = 1\nI == INSTANCE ExtOpC WITH F <- G\nInv == I!Use\nInit == x = 0\nNext == x' = x", "INIT Init\nNEXT Next\nINVARIANT Inv\n", 0),
+        ];
+
+        for (name, body, cfg, want) in cases {
+            let src = format!("---- MODULE {name} ----\n{body}\n====\n");
+            let tla_path = format!("/{name}.tla");
+            let cfg_path = format!("/{name}.cfg");
+            let mut files: Vec<(&str, &str)> = base_files.to_vec();
+            files.push((&tla_path, &src));
+            files.push((&cfg_path, cfg));
+            let (rc, out) = run_with_files(&files, &["--strict-sany", "-workers", "1", "-config", &cfg_path, &tla_path]);
+            assert_eq!(rc, *want, "let/arity case {name}: expected rc={want}, got rc={rc}:\n{out}");
+        }
+    }
+
+    #[test]
+    fn strict_sany_works_in_conform_and_parallel_workers() {
+        let _guard = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = crate::EnvRestore::capture(&["EVERYSTATE_EVAL", "EVERYSTATE_BITPACK", "FASTTLC_STRICT_SANY"]);
+        std::env::remove_var("FASTTLC_STRICT_SANY");
+
+        let valid_tla = "---- MODULE ConfOk ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nInv == x \\in {0, 1}\n====\n";
+        let bad_tla = "---- MODULE ConfBad ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nInv == LET x == 0 IN x = 0\n====\n";
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        let trace = "{\"state\": {\"x\": 0}}\n{\"state\": {\"x\": 1}}\n";
+
+        let (rc_ok, out_ok) = run_with_files(
+            &[("/ConfOk.tla", valid_tla), ("/ConfOk.cfg", cfg), ("/t.jsonl", trace)],
+            &["conform", "--strict-sany", "-trace", "/t.jsonl", "-config", "/ConfOk.cfg", "/ConfOk.tla"],
+        );
+        assert_eq!(rc_ok, 0, "conform --strict-sany must accept valid spec:\n{out_ok}");
+
+        let (rc_bad, out_bad) = run_with_files(
+            &[("/ConfBad.tla", bad_tla), ("/ConfBad.cfg", cfg), ("/t.jsonl", trace)],
+            &["conform", "--strict-sany", "-trace", "/t.jsonl", "-config", "/ConfBad.cfg", "/ConfBad.tla"],
+        );
+        assert_eq!(rc_bad, 150, "conform --strict-sany must reject shadowed LET with exit 150:\n{out_bad}");
+
+        let (rc_par_ok, out_par_ok) = run_with_files(
+            &[("/ConfOk.tla", valid_tla), ("/ConfOk.cfg", cfg)],
+            &["--strict-sany", "-workers", "2", "-config", "/ConfOk.cfg", "/ConfOk.tla"],
+        );
+        assert_eq!(rc_par_ok, 0, "-workers 2 --strict-sany must accept valid spec:\n{out_par_ok}");
+
+        let (rc_par_bad, out_par_bad) = run_with_files(
+            &[("/ConfBad.tla", bad_tla), ("/ConfBad.cfg", cfg)],
+            &["--strict-sany", "-workers", "2", "-config", "/ConfBad.cfg", "/ConfBad.tla"],
+        );
+        assert_eq!(rc_par_bad, 150, "-workers 2 --strict-sany must reject shadowed LET with exit 150:\n{out_par_bad}");
     }
 }

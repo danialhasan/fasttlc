@@ -1511,6 +1511,7 @@ pub const USAGE: &str = concat!(
     "  -behavior        print one full-state behaviour of the spec that matches the trace\n",
     "  -limit N         stop when more than N spec states are consistent with the trace (default 100000)\n",
     "  -noconstraints   ignore CONSTRAINT and ACTION_CONSTRAINT bounds of the configuration\n",
+    "  -strict-sany     enforce Java SANY syntax, scoping, shadowing, and ordering checks (exit 150)\n",
     "  -json            print a single JSON result object\n\n",
     "An observation is a JSON object; every key is optional and other keys are ignored:\n",
     "  {\"action\": \"Handle\", \"params\": [1], \"state\": {\"charges\": 1, \"queue\": [\"a\", \"b\"]}}\n",
@@ -1531,6 +1532,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     let mut opts = ConformOptions::default();
     let (mut spec, mut config, mut trace): (Option<String>, Option<String>, Option<String>) = (None, None, None);
     let mut json = false;
+    let mut strict_sany = false;
     let mut i = 0;
     let usage_error = |m: &str| -> i32 {
         host.print(&format!("Error: {}\n\n{}", m, USAGE));
@@ -1562,6 +1564,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             "-stutter" => opts.stutter = true,
             "-behavior" | "-behaviour" => opts.behavior = true,
             "-noconstraints" => opts.constraints = false,
+            "-strict-sany" | "--strict-sany" => strict_sany = true,
             "-json" => json = true,
             // a trace is checked by one thread, whatever the number of workers asked for
             "-workers" => i += 1,
@@ -1590,6 +1593,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         Some(t) => t,
         None => return usage_error("Missing trace file (-trace FILE)."),
     };
+    let _strict_guard = crate::modules::StrictSanyGuard::enter(strict_sany);
     let spec_path = if spec.ends_with(".tla") { spec.clone() } else { format!("{}.tla", spec) };
     let dir = dirname(&path_resolve(&host.cwd(), &spec_path));
     let root_name = basename(&spec_path, ".tla").to_string();

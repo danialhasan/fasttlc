@@ -116,6 +116,7 @@ struct Parser {
     last: Tok,
     module: String,
     stop: Tok,
+    strict_sany: bool,
 }
 
 fn is_op(t: &Tok, v: &str) -> bool {
@@ -135,6 +136,18 @@ impl Parser {
             last,
             module: module.to_string(),
             stop: Tok { t: T::Eof, v: Rc::from("<end of junction item>"), line: 0, col: 0, ec: 0, n: 0, stop: true },
+            strict_sany: crate::modules::strict_sany_enabled(),
+        }
+    }
+    /// Push a junction column frame when entering a delimited form (`(...)`, `[...]`, `{...}`, `<<...>>`, `LET...IN`, etc.).
+    /// Under `--strict-sany`, Java SANY requires every token inside a junction item to remain strictly to the right of
+    /// the enclosing bullet column even inside delimiters; default mode preserves lenient `-1` behavior.
+    fn push_delim(&mut self) {
+        if self.strict_sany {
+            let top = self.js.last().copied().unwrap_or(-1);
+            self.js.push(top);
+        } else {
+            self.js.push(-1);
         }
     }
     fn raw(&self) -> &Tok {
@@ -299,7 +312,8 @@ impl Parser {
                             break;
                         }
                     }
-                    return Ok(Some(Unit::Recursive(decls)));
+                    let loc = [t.line, t.col, self.last.line, self.last.ec];
+                    return Ok(Some(Unit::Recursive(decls, loc)));
                 }
                 "LOCAL" => {
                     self.next()?;
@@ -448,7 +462,7 @@ impl Parser {
                 self.expect_op(")")?;
             } else if is_op(&n1, "[") {
                 self.next()?;
-                self.js.push(-1);
+                self.push_delim();
                 fn_bounds = Some(self.parse_bounds()?);
                 self.js.pop();
                 self.expect_op("]")?;
@@ -835,7 +849,7 @@ impl Parser {
             let (bl, bc) = (e.loc[0], e.loc[1]);
             if &*t.v == "[" {
                 self.next()?;
-                self.js.push(-1);
+                self.push_delim();
                 let mut args = vec![self.parse_expr()?];
                 while self.eat_op(",")? {
                     args.push(self.parse_expr()?);
@@ -884,13 +898,13 @@ impl Parser {
         };
         let loc: Loc = [t.line, t.col, t.line, t.ec];
         if prefix(&t.v).is_some() || &*t.v == "'" {
-            return Node::new(loc, E::Lambda { params: vec![Param { name: name("_a"), arity: 0 }], body: Box::new(Node::new(loc, E::Op(f, vec![app("_a", loc)]))) });
+            return Node::new(loc, E::Lambda { params: vec![Param { name: name("$op_a"), arity: 0 }], body: Box::new(Node::new(loc, E::Op(f, vec![app("$op_a", loc)]))) });
         }
         Node::new(
             loc,
             E::Lambda {
-                params: vec![Param { name: name("_a"), arity: 0 }, Param { name: name("_b"), arity: 0 }],
-                body: Box::new(Node::new(loc, E::Op(f, vec![app("_a", loc), app("_b", loc)]))),
+                params: vec![Param { name: name("$op_a"), arity: 0 }, Param { name: name("$op_b"), arity: 0 }],
+                body: Box::new(Node::new(loc, E::Op(f, vec![app("$op_a", loc), app("$op_b", loc)]))),
             },
         )
     }
@@ -911,7 +925,7 @@ impl Parser {
     }
 
     fn parse_args(&mut self) -> R<Vec<Node>> {
-        self.js.push(-1);
+        self.push_delim();
         let mut args = vec![];
         loop {
             args.push(self.parse_op_arg()?);
@@ -1036,7 +1050,7 @@ impl Parser {
         match &*t.v {
             "(" => {
                 self.next()?;
-                self.js.push(-1);
+                self.push_delim();
                 let mut e = self.parse_expr()?;
                 self.js.pop();
                 self.expect_op(")")?;
@@ -1046,7 +1060,7 @@ impl Parser {
             "/\\" | "\\/" => return self.parse_junction(&t.v),
             "<<" => {
                 self.next()?;
-                self.js.push(-1);
+                self.push_delim();
                 let mut items = vec![];
                 if !self.isop(">>") && !self.isop(">>_") {
                     loop {
@@ -1120,7 +1134,7 @@ impl Parser {
                 e = self.mk(bl, bc, E::Dot { e: Box::new(e), field: str_id(&f.v) });
             } else {
                 self.next()?;
-                self.js.push(-1);
+                self.push_delim();
                 let mut args = vec![self.parse_expr()?];
                 while self.eat_op(",")? {
                     args.push(self.parse_expr()?);
@@ -1238,24 +1252,31 @@ impl Parser {
             "LET" => {
                 self.next()?;
                 let mut defs = vec![];
-                self.js.push(-1);
+                let mut recs: Vec<(usize, Vec<Param>, Loc)> = vec![];
+                self.push_delim();
                 while !self.iskw("IN") {
                     if self.iskw("RECURSIVE") {
-                        self.next()?;
+                        let rt = self.next()?;
+                        let mut decls = vec![];
                         loop {
-                            self.parse_op_decl()?;
+                            decls.push(self.parse_op_decl()?);
                             if !self.eat_op(",")? {
                                 break;
                             }
                         }
+                        let loc = [rt.line, rt.col, self.last.line, self.last.ec];
+                        recs.push((defs.len(), decls, loc));
                         continue;
                     }
                     defs.push(self.parse_def()?);
                 }
+                if self.strict_sany && defs.is_empty() && recs.is_empty() {
+                    return self.fail("Expected at least one definition in LET");
+                }
                 self.js.pop();
                 self.expect_kw("IN")?;
                 let body = self.parse_expr()?;
-                Ok(self.mk_t(t, E::Let { defs: defs.leak(), body: Box::leak(Box::new(body)) }))
+                Ok(self.mk_t(t, E::Let { defs: defs.leak(), recs: recs.leak(), body: Box::leak(Box::new(body)) }))
             }
             "CHOOSE" => {
                 self.next()?;
@@ -1284,7 +1305,7 @@ impl Parser {
                 self.next()?;
                 let v = self.parse_subscript()?;
                 self.expect_op("(")?;
-                self.js.push(-1);
+                self.push_delim();
                 let a = self.parse_expr()?;
                 self.js.pop();
                 self.expect_op(")")?;
@@ -1296,7 +1317,7 @@ impl Parser {
 
     fn parse_set(&mut self, t: &Tok) -> R<Node> {
         self.next()?;
-        self.js.push(-1);
+        self.push_delim();
         let r = self.parse_set_inner(t);
         self.js.pop();
         r
@@ -1352,7 +1373,7 @@ impl Parser {
 
     fn parse_bracket(&mut self, t: &Tok) -> R<Node> {
         self.next()?;
-        self.js.push(-1);
+        self.push_delim();
         let r = self.parse_bracket_inner(t);
         self.js.pop();
         r

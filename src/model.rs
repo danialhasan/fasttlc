@@ -119,7 +119,7 @@ impl Builder {
     fn process_spec(&mut self, e: N, ctx: &C, nm: &str) -> R<()> {
         let ev = self.ev;
         match &e.e {
-            E::Let { defs, body } => return self.process_spec(body, &ev.bind_let(defs, ctx), nm),
+            E::Let { defs, body, .. } => return self.process_spec(body, &ev.bind_let(defs, ctx), nm),
             E::App { .. } => {
                 if let Some((b, c)) = ev.expand_app(e, ctx)? {
                     let (an, args, r) = app_parts(e).unwrap();
@@ -186,7 +186,7 @@ impl Builder {
     fn split(&mut self, e: N, ctx: &C, nm: &str, def: Option<&'static Def>, module: &str) -> R<()> {
         let ev = self.ev;
         match &e.e {
-            E::Let { defs, body } => return self.split(body, &ev.bind_let(defs, ctx), nm, def, module),
+            E::Let { defs, body, .. } => return self.split(body, &ev.bind_let(defs, ctx), nm, def, module),
             E::App { .. } => {
                 let (an, args, r) = app_parts(e).unwrap();
                 if let Res::Def(rd) = r {
@@ -254,7 +254,7 @@ impl Builder {
     fn process_prop(&mut self, e: N, ctx: &C, nm: &str) -> R<()> {
         let ev = self.ev;
         match &e.e {
-            E::Let { defs, body } => return self.process_prop(body, &ev.bind_let(defs, ctx), nm),
+            E::Let { defs, body, .. } => return self.process_prop(body, &ev.bind_let(defs, ctx), nm),
             E::App { .. } => {
                 if let Some((b, c)) = ev.expand_app(e, ctx)? {
                     let (an, args, r) = app_parts(e).unwrap();

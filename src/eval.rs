@@ -1699,7 +1699,7 @@ impl Evaluator {
                 }
                 self.fail("Attempted to evaluate a CASE expression in which none of the conditions were true.".into(), n)
             }
-            E::Let { defs, body } => self.eval(body, &self.bind_let(defs, ctx)),
+            E::Let { defs, body, .. } => self.eval(body, &self.bind_let(defs, ctx)),
             E::Quant { forall, bounds, body } => {
                 let body: N = body;
                 if *forall {
@@ -2123,7 +2123,7 @@ impl Evaluator {
                 }
                 return self.fail("Attempted to evaluate a CASE expression in which none of the conditions were true.".into(), n);
             }
-            E::Let { defs, body } => return self.eval_lazy(body, &self.bind_let(defs, ctx)),
+            E::Let { defs, body, .. } => return self.eval_lazy(body, &self.bind_let(defs, ctx)),
             E::FnApp { f, args } => {
                 if crate::modules::tail_fn(n) {
                     let fv = self.eval_lazy(f, ctx)?;
@@ -2599,7 +2599,7 @@ impl Evaluator {
         let mut e = e;
         let mut ctx = ctx.clone();
         for _ in 0..100 {
-            if let E::Let { defs, body } = &e.e {
+            if let E::Let { defs, body, .. } = &e.e {
                 ctx = self.bind_let(defs, &ctx);
                 e = body;
                 continue;
@@ -2684,7 +2684,7 @@ impl Evaluator {
         let mut ctx = ctx.clone();
         for _ in 0..100 {
             match &lhs.e {
-                E::Let { defs, body } => {
+                E::Let { defs, body, .. } => {
                     ctx = self.bind_let(defs, &ctx);
                     lhs = body;
                 }
@@ -2917,7 +2917,7 @@ impl Evaluator {
                 }
                 return self.fail("Attempted to evaluate a CASE expression in which none of the conditions were true.".into(), e);
             }
-            E::Let { defs, body } => return self.enumerate(body, &self.bind_let(defs, ctx), k),
+            E::Let { defs, body, .. } => return self.enumerate(body, &self.bind_let(defs, ctx), k),
             E::App { .. } => {
                 if let Some((b, c)) = self.expand_app(e, ctx)? {
                     return self.enumerate(b, &c, k);

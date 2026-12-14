@@ -214,7 +214,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
                     return self.to_live(b, &c);
                 }
             }
-            E::Let { defs, body } => return self.to_live(body, &ev.bind_let(defs, ctx)),
+            E::Let { defs, body, .. } => return self.to_live(body, &ev.bind_let(defs, ctx)),
             E::Quant { forall, bounds, body } => {
                 let mut ctxs: Vec<C> = vec![];
                 ev.set_state(&StateData::blank(0), None);

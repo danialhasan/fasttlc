@@ -139,7 +139,7 @@ pub enum E {
     App { name: Name, args: Vec<Node>, sel: Option<Vec<Sel>>, r: Cell<Res>, implicit: bool },
     Op(K, Vec<Node>),
     Case { arms: Vec<(Node, Node)>, other: Option<Box<Node>> },
-    Let { defs: &'static [LetDef], body: N },
+    Let { defs: &'static [LetDef], recs: &'static [(usize, Vec<Param>, Loc)], body: N },
     Quant { forall: bool, bounds: Vec<Bound>, body: Box<Node> },
     Choose { bound: Bound, body: Box<Node> },
     SetFilter { bound: Bound, pred: Box<Node> },
@@ -189,7 +189,7 @@ impl Node {
 pub enum Unit {
     Variables(Vec<Name>),
     Constants(Vec<Param>),
-    Recursive(Vec<Param>),
+    Recursive(Vec<Param>, Loc),
     Def(DefNode),
     Instance(InstNode),
     Assume { name: Option<Name>, e: Node, loc: Loc, axiom: bool },

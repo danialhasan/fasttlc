@@ -2854,7 +2854,7 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
                     bound.extend(params.iter().map(|p| p.name));
                     collect(body, bound, free, ok);
                 }
-                E::Let { defs, body } => {
+                E::Let { defs, body, .. } => {
                     for d in defs.iter() {
                         match d {
                             LetDef::Inst(_) => {
@@ -3090,7 +3090,7 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
                 }
             }
             E::Op(k, a) => self.compile_op(*k, a, sc),
-            E::Let { defs, body } => {
+            E::Let { defs, body, .. } => {
                 let mut inner = sc.clone();
                 for ld in defs.iter() {
                     match ld {
@@ -3241,7 +3241,7 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
         };
         let var_name = d.params[var_idx].name;
         let (ld, let_body): (&'static DefNode, N) = match &else_e.e {
-            E::Let { defs, body } if defs.len() == 1 => match &defs[0] {
+            E::Let { defs, body, .. } if defs.len() == 1 => match &defs[0] {
                 LetDef::Def(ld) if ld.params.is_empty() => (ld, &**body),
                 _ => return None,
             },
@@ -5152,7 +5152,7 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
                 }
                 Some(BAction::Guard(self.compile_bool(n, sc)?))
             }
-            E::Let { defs, body } => {
+            E::Let { defs, body, .. } => {
                 let mut inner = sc.clone();
                 for ld in defs.iter() {
                     match ld {

@@ -107,6 +107,12 @@ impl Sym {
     fn is_inst(&self) -> bool {
         matches!(self, Sym::Def(d) if d.inst.is_some())
     }
+    fn kind_and_arity(&self) -> (u8, usize) {
+        match self {
+            Sym::Decl(d) => (if d.is_var { 1 } else { 2 }, if d.is_var { 0 } else { d.arity }),
+            Sym::Def(d) => (3, d.resolved().params.len()),
+        }
+    }
 }
 
 /// Insertion-ordered map (JS Map semantics: re-setting a key keeps its position).
@@ -147,11 +153,66 @@ pub struct ModuleInfo {
     pub vars: Vec<&'static Decl>,
     pub assumes: Vec<&'static Assume>,
     pub own_defs: Vec<&'static Def>,
+    pub inst_prefixes: HashSet<Name>,
 }
 
 pub type SourceResolver = Box<dyn Fn(&str) -> Option<String>>;
 
-type Scope = Vec<(Name, bool, Option<LocalDef>)>;
+#[derive(Clone)]
+struct ScopeEntry {
+    name: Name,
+    used: bool,
+    ld: Option<LocalDef>,
+    arity: usize,
+    let_def: Option<&'static DefNode>,
+    inst_def: Option<&'static Def>,
+    is_inst_prefix: bool,
+}
+
+impl ScopeEntry {
+    fn bound(name: Name) -> Self {
+        ScopeEntry { name, used: false, ld: None, arity: 0, let_def: None, inst_def: None, is_inst_prefix: false }
+    }
+    fn param(p: &Param) -> Self {
+        ScopeEntry { name: p.name, used: false, ld: None, arity: p.arity, let_def: None, inst_def: None, is_inst_prefix: false }
+    }
+    fn rec_fn(name: Name) -> Self {
+        ScopeEntry { name, used: false, ld: Some(LocalDef::Fn), arity: 0, let_def: None, inst_def: None, is_inst_prefix: false }
+    }
+}
+
+type Scope = Vec<ScopeEntry>;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ExpectedArg {
+    Exact(usize),
+    AnyOp,
+}
+
+fn expected_def_arg(d: &'static Def, i: usize) -> ExpectedArg {
+    let rd = d.resolved();
+    if let Some(bi) = rd.builtin.get() {
+        return if i < 32 && (bi.ops & (1u32 << i)) != 0 { ExpectedArg::AnyOp } else { ExpectedArg::Exact(0) };
+    }
+    if let Some(inst) = &rd.inst {
+        if i < inst.nparams {
+            return ExpectedArg::Exact(rd.params.get(i).map_or(0, |p| p.arity));
+        }
+        return expected_def_arg(inst.orig, i - inst.nparams);
+    }
+    ExpectedArg::Exact(rd.params.get(i).map_or(0, |p| p.arity))
+}
+
+fn is_fixed_builtin_op(s: &str) -> bool {
+    matches!(
+        s,
+        "/\\" | "\\/" | "~" | "=>" | "<=>" | "=" | "/=" | "\\in" | "\\notin" | "\\subseteq" | "\\cup" | "\\cap" | "\\" | "\\X" | "'" | "[]" | "<>" | "~>" | "-+->" | "\\cdot"
+    )
+}
+
+fn is_builtin_sym_name(nm: Name, globals: &OrdMap) -> bool {
+    globals.get(nm).is_some() || is_fixed_builtin_op(&name_str(nm))
+}
 
 thread_local! {
     static STRICT_SANY_TLS: Cell<bool> = const { Cell::new(false) };
@@ -315,27 +376,51 @@ impl Loader {
             for (k, v) in &o.syms.items {
                 info.syms.set(*k, *v);
             }
+            for p in &o.inst_prefixes {
+                info.inst_prefixes.insert(*p);
+            }
         }
         let mut inner: HashMap<Name, Rc<ModuleInfo>> = HashMap::new();
         let mut extended: HashSet<Name> = HashSet::new();
+        let strict = strict_sany_enabled();
         fn add(
             info: &mut ModuleInfo,
             outer: Option<&ModuleInfo>,
             extended: &HashSet<Name>,
+            globals: &OrdMap,
+            strict: bool,
+            from_extends: bool,
             me: Name,
             name: Name,
             sym: Sym,
             local: bool,
             loc: Loc,
         ) -> R<()> {
+            if strict && is_builtin_sym_name(name, globals) {
+                return sem_err(format!("Symbol {} is a built-in operator, and cannot be redefined.", name), Some(loc), me);
+            }
             if let Some(prev) = info.syms.get(name) {
                 if !prev.same(&sym) {
                     let own = sym.module() == me && !sym.is_inst();
                     let prev_own = prev.module() == me && !prev.is_inst();
                     if !own {
+                        if strict {
+                            let (pk, pa) = prev.kind_and_arity();
+                            let (sk, sa) = sym.kind_and_arity();
+                            if pk != sk || (!from_extends && pa != sa) {
+                                return sem_err(format!("Multiply-defined symbol '{}' in module {}", name, me), Some(loc), me);
+                            }
+                        }
                         return Ok(()); // imported symbols: first one wins
                     }
-                    if (prev_own || extended.contains(&name))
+                    if strict {
+                        let same_outer_decl = matches!(sym, Sym::Decl(_))
+                            && outer.map_or(false, |o| o.syms.get(name).map_or(false, |x| x.same(&prev)))
+                            && prev.kind_and_arity() == sym.kind_and_arity();
+                        if !same_outer_decl {
+                            return sem_err(format!("Multiply-defined symbol '{}' in module {}", name, me), Some(loc), me);
+                        }
+                    } else if (prev_own || extended.contains(&name))
                         && !outer.map_or(false, |o| o.syms.get(name).map_or(false, |x| x.same(&prev)))
                     {
                         return sem_err(format!("Multiply-defined symbol '{}' in module {}", name, me), Some(loc), me);
@@ -348,12 +433,14 @@ impl Loader {
             }
             Ok(())
         }
-        let strict = strict_sany_enabled();
         let mut strict_init_visible: HashSet<Name> = HashSet::new();
         if strict {
             if let Some(o) = outer {
                 for (k, _) in &o.syms.items {
                     strict_init_visible.insert(*k);
+                }
+                for p in &o.inst_prefixes {
+                    strict_init_visible.insert(*p);
                 }
             }
         }
@@ -361,7 +448,7 @@ impl Loader {
         for m in &ast.extends {
             let ext = self.load(*m, Some(me))?;
             for (k, v) in &ext.exports.items {
-                add(&mut info, outer, &extended, me, *k, *v, false, [0; 4])?;
+                add(&mut info, outer, &extended, &self.globals, strict, true, me, *k, *v, false, [0; 4])?;
                 extended.insert(*k);
                 if strict {
                     strict_init_visible.insert(*k);
@@ -387,6 +474,7 @@ impl Loader {
             Expose(Name),
             Recursive(Name, usize, Loc),
             Def(&'static Def, bool),
+            UnnamedTheorem(N),
             Assume(&'static Assume, Option<Name>),
             Instance(&'static InstNode, Rc<Vec<InstSubst>>, Vec<Name>),
         }
@@ -399,7 +487,7 @@ impl Loader {
                     for n in names {
                         let d = leak(Decl { is_var: true, name: *n, arity: 0, idx: Cell::new(-1), module: me, value: RefCell::new(None), subst: Cell::new(None) });
                         info.vars.push(d);
-                        add(&mut info, outer, &extended, me, *n, Sym::Decl(d), false, [0; 4])?;
+                        add(&mut info, outer, &extended, &self.globals, strict, false, me, *n, Sym::Decl(d), false, [0; 4])?;
                         if strict {
                             strict_steps.push(StrictStep::Expose(*n));
                         }
@@ -409,7 +497,7 @@ impl Loader {
                     for p in decls {
                         let d = leak(Decl { is_var: false, name: p.name, arity: p.arity, idx: Cell::new(-1), module: me, value: RefCell::new(None), subst: Cell::new(None) });
                         info.consts.push(d);
-                        add(&mut info, outer, &extended, me, p.name, Sym::Decl(d), false, [0; 4])?;
+                        add(&mut info, outer, &extended, &self.globals, strict, false, me, p.name, Sym::Decl(d), false, [0; 4])?;
                         if strict {
                             strict_steps.push(StrictStep::Expose(p.name));
                         }
@@ -417,7 +505,7 @@ impl Loader {
                 }
                 Unit::Def(dn) => {
                     let def = leak(Def::new(dn.name, dn.params.clone(), Some(&dn.body), me, dn.local, dn.loc));
-                    add(&mut info, outer, &extended, me, dn.name, Sym::Def(def), dn.local, dn.loc)?;
+                    add(&mut info, outer, &extended, &self.globals, strict, false, me, dn.name, Sym::Def(def), dn.local, dn.loc)?;
                     info.own_defs.push(def);
                     if strict {
                         strict_steps.push(StrictStep::Def(def, false));
@@ -446,6 +534,9 @@ impl Loader {
                     }
                     let substs = Rc::new(substs);
                     let prefix = u.name;
+                    if let Some(p) = prefix {
+                        info.inst_prefixes.insert(p);
+                    }
                     let mut inst_names: Vec<Name> = vec![];
                     for (nm, sym) in &m.exports.items {
                         let sd = match sym {
@@ -453,14 +544,14 @@ impl Loader {
                             _ => continue,
                         };
                         if sd.builtin.get().is_some() && prefix.is_none() {
-                            add(&mut info, outer, &extended, me, *nm, *sym, u.local, sd.loc)?;
+                            add(&mut info, outer, &extended, &self.globals, strict, false, me, *nm, *sym, u.local, sd.loc)?;
                             if strict {
                                 inst_names.push(*nm);
                             }
                             continue;
                         }
                         if substs.is_empty() && u.params.is_empty() && prefix.is_none() {
-                            add(&mut info, outer, &extended, me, *nm, *sym, u.local, sd.loc)?;
+                            add(&mut info, outer, &extended, &self.globals, strict, false, me, *nm, *sym, u.local, sd.loc)?;
                             if strict {
                                 inst_names.push(*nm);
                             }
@@ -475,7 +566,7 @@ impl Loader {
                         let mut def = Def::new(dname, params, None, me, u.local, sd.loc);
                         def.inst = Some(Inst { orig: sd, substs: substs.clone(), nparams: u.params.len(), env_cache: RefCell::new(None) });
                         let def = leak(def);
-                        add(&mut info, outer, &extended, me, dname, Sym::Def(def), u.local, sd.loc)?;
+                        add(&mut info, outer, &extended, &self.globals, strict, false, me, dname, Sym::Def(def), u.local, sd.loc)?;
                         if strict {
                             inst_names.push(dname);
                         }
@@ -490,7 +581,7 @@ impl Loader {
                     info.assumes.push(a);
                     if let Some(nm) = nm {
                         let def = leak(Def::new(*nm, vec![], Some(e), me, false, *loc));
-                        add(&mut info, outer, &extended, me, *nm, Sym::Def(def), false, *loc)?;
+                        add(&mut info, outer, &extended, &self.globals, strict, false, me, *nm, Sym::Def(def), false, *loc)?;
                     }
                     if strict {
                         strict_steps.push(StrictStep::Assume(a, *nm));
@@ -500,23 +591,25 @@ impl Loader {
                     if let Some(nm) = nm {
                         if !matches!(e.e, E::AssumeProve) {
                             let def = leak(Def::new(*nm, vec![], Some(e), me, false, *loc));
-                            add(&mut info, outer, &extended, me, *nm, Sym::Def(def), false, *loc)?;
+                            add(&mut info, outer, &extended, &self.globals, strict, false, me, *nm, Sym::Def(def), false, *loc)?;
                             info.own_defs.push(def);
                             theorem_defs.push(def);
                             if strict {
                                 strict_steps.push(StrictStep::Def(def, true));
                             }
                         }
+                    } else if strict && !matches!(e.e, E::AssumeProve) {
+                        strict_steps.push(StrictStep::UnnamedTheorem(e));
                     }
                 }
                 Unit::Module(m) => {
                     let i = self.process(m, Some(&info))?;
                     inner.insert(m.name, Rc::new(i));
                 }
-                Unit::Recursive(decls) => {
+                Unit::Recursive(decls, loc) => {
                     if strict {
                         for p in decls {
-                            strict_steps.push(StrictStep::Recursive(p.name, p.arity, [0; 4]));
+                            strict_steps.push(StrictStep::Recursive(p.name, p.arity, *loc));
                         }
                     }
                 }
@@ -526,6 +619,7 @@ impl Loader {
         if strict {
             let prev_vis = self.strict_visible.replace(strict_init_visible);
             let res: R<()> = (|| {
+                let mut pending_rec: HashMap<Name, (usize, Loc)> = HashMap::new();
                 for step in strict_steps {
                     match step {
                         StrictStep::Expose(nm) => {
@@ -534,13 +628,20 @@ impl Loader {
                             }
                         }
                         StrictStep::Recursive(nm, arity, loc) => {
+                            if is_builtin_sym_name(nm, &self.globals) {
+                                return sem_err(format!("Symbol {} is a built-in operator, and cannot be redefined.", nm), Some(loc), me);
+                            }
+                            if self.strict_visible.as_ref().map_or(false, |v| v.contains(&nm)) || pending_rec.contains_key(&nm) {
+                                return sem_err(format!("Multiply-defined symbol '{}' in module {}", nm, me), Some(loc), me);
+                            }
                             match info.syms.get(nm) {
-                                Some(Sym::Def(d)) if d.module == me && d.params.len() == arity => {
+                                Some(Sym::Def(d)) if d.module == me && d.inst.is_none() && !contains_ptr(&theorem_defs, d) && d.params.len() == arity => {
+                                    pending_rec.insert(nm, (arity, loc));
                                     if let Some(v) = self.strict_visible.as_mut() {
                                         v.insert(nm);
                                     }
                                 }
-                                Some(Sym::Def(d)) if d.module == me => {
+                                Some(Sym::Def(d)) if d.module == me && d.inst.is_none() && !contains_ptr(&theorem_defs, d) => {
                                     return sem_err(
                                         format!("RECURSIVE declaration '{}' has arity {}, but definition has arity {}.", nm, arity, d.params.len()),
                                         Some(d.loc),
@@ -548,35 +649,64 @@ impl Loader {
                                     );
                                 }
                                 _ => {
-                                    return sem_err(format!("RECURSIVE declaration '{}' has no matching definition in module {}.", nm, me), Some(loc), me);
+                                    return sem_err(format!("Symbol {} declared in RECURSIVE statement but not defined.", nm), Some(loc), me);
                                 }
                             }
                         }
                         StrictStep::Def(d, is_thm) => {
-                            let mut scope: Scope = d.params.iter().map(|p| (p.name, false, None)).collect();
+                            if !is_thm {
+                                if let Some((rec_arity, _)) = pending_rec.remove(&d.name) {
+                                    if d.params.len() != rec_arity {
+                                        return sem_err(
+                                            format!("Definition of {} has different arity than its RECURSIVE declaration.", d.name),
+                                            Some(d.loc),
+                                            me,
+                                        );
+                                    }
+                                } else {
+                                    if is_builtin_sym_name(d.name, &self.globals) {
+                                        return sem_err(format!("Symbol {} is a built-in operator, and cannot be redefined.", d.name), Some(d.loc), me);
+                                    }
+                                    if self.strict_visible.as_ref().map_or(false, |v| v.contains(&d.name)) {
+                                        return sem_err(format!("Multiply-defined symbol '{}' in module {}", d.name, me), Some(d.loc), me);
+                                    }
+                                }
+                            } else {
+                                if is_builtin_sym_name(d.name, &self.globals) {
+                                    return sem_err(format!("Symbol {} is a built-in operator, and cannot be redefined.", d.name), Some(d.loc), me);
+                                }
+                                if self.strict_visible.as_ref().map_or(false, |v| v.contains(&d.name)) {
+                                    return sem_err(format!("Multiply-defined symbol '{}' in module {}", d.name, me), Some(d.loc), me);
+                                }
+                            }
+                            let mut scope: Scope = Vec::with_capacity(d.params.len());
+                            for p in &d.params {
+                                if p.name == d.name {
+                                    return sem_err(format!("Operator {} already defined or declared.", d.name), Some(d.loc), me);
+                                }
+                                self.check_strict_bind(p.name, &scope, d.loc, me)?;
+                                scope.push(ScopeEntry::param(p));
+                            }
                             let body = d.body.get().unwrap();
                             self.lab = Default::default();
-                            if let Err(e) = self.resolve(body, &mut scope, &info) {
-                                // In strict SANY mode, never mask forward references inside THEOREMs as TRUE.
-                                let is_forward_ref = match &*e {
-                                    Fail::Tla(te) => {
-                                        te.msg.starts_with("Unknown operator: `") && {
-                                            let rest = &te.msg["Unknown operator: `".len()..];
-                                            rest.split('\'').next().map_or(false, |nm| info.syms.get(name(nm)).is_some())
-                                        }
-                                    }
-                                    _ => false,
-                                };
-                                if !matches!(*e, Fail::Tla(_)) || !is_thm || is_forward_ref {
-                                    return Err(e);
-                                }
-                                d.body.set(Some(leak(Node::new(d.loc, E::Bool(true)))));
-                            }
+                            self.resolve(body, &mut scope, &info)?;
                             if let Some(v) = self.strict_visible.as_mut() {
                                 v.insert(d.name);
                             }
                         }
+                        StrictStep::UnnamedTheorem(e) => {
+                            self.lab = Default::default();
+                            self.resolve(e, &mut vec![], &info)?;
+                        }
                         StrictStep::Assume(a, opt_nm) => {
+                            if let Some(nm) = opt_nm {
+                                if is_builtin_sym_name(nm, &self.globals) {
+                                    return sem_err(format!("Symbol {} is a built-in operator, and cannot be redefined.", nm), Some(a.e.loc), me);
+                                }
+                                if self.strict_visible.as_ref().map_or(false, |v| v.contains(&nm)) {
+                                    return sem_err(format!("Multiply-defined symbol '{}' in module {}", nm, me), Some(a.e.loc), me);
+                                }
+                            }
                             self.lab = Default::default();
                             self.resolve(a.e, &mut vec![], &info)?;
                             if let Some(nm) = opt_nm {
@@ -586,15 +716,30 @@ impl Loader {
                             }
                         }
                         StrictStep::Instance(u, substs, inst_names) => {
-                            let mut scope: Scope = u.params.iter().map(|p| (p.name, false, None)).collect();
+                            if let Some(prefix) = u.name {
+                                if is_builtin_sym_name(prefix, &self.globals) {
+                                    return sem_err(format!("Symbol {} is a built-in operator, and cannot be redefined.", prefix), Some(u.loc), me);
+                                }
+                                if self.strict_visible.as_ref().map_or(false, |v| v.contains(&prefix)) {
+                                    return sem_err(format!("Multiply-defined symbol '{}' in module {}", prefix, me), Some(u.loc), me);
+                                }
+                            }
+                            let mut scope: Scope = Vec::with_capacity(u.params.len());
+                            for p in &u.params {
+                                if u.name == Some(p.name) {
+                                    return sem_err(format!("Operator {} already defined or declared.", p.name), Some(u.loc), me);
+                                }
+                                self.check_strict_bind(p.name, &scope, u.loc, me)?;
+                                scope.push(ScopeEntry::param(p));
+                            }
                             self.lab = Default::default();
                             for s in substs.iter() {
-                                if matches!(s.e.e, E::App { .. }) {
-                                    s.e.op_arg.set(true);
-                                }
-                                self.resolve(s.e, &mut scope, &info)?;
+                                self.resolve_strict_arg(s.e, ExpectedArg::Exact(s.arity), &mut scope, &info)?;
                             }
                             if let Some(v) = self.strict_visible.as_mut() {
+                                if let Some(prefix) = u.name {
+                                    v.insert(prefix);
+                                }
                                 for nm in inst_names {
                                     v.insert(nm);
                                 }
@@ -602,13 +747,16 @@ impl Loader {
                         }
                     }
                 }
+                if let Some((nm, (_, loc))) = pending_rec.into_iter().next() {
+                    return sem_err(format!("Symbol {} declared in RECURSIVE statement but not defined.", nm), Some(loc), me);
+                }
                 Ok(())
             })();
             self.strict_visible = prev_vis;
             res?;
         } else {
             for d in info.own_defs.clone() {
-                let mut scope: Scope = d.params.iter().map(|p| (p.name, false, None)).collect();
+                let mut scope: Scope = d.params.iter().map(ScopeEntry::param).collect();
                 let body = d.body.get().unwrap();
                 self.lab = Default::default();
                 if let Err(e) = self.resolve(body, &mut scope, &info) {
@@ -626,7 +774,7 @@ impl Loader {
                 }
             }
             for (u, substs) in resolve_later {
-                let mut scope: Scope = u.params.iter().map(|p| (p.name, false, None)).collect();
+                let mut scope: Scope = u.params.iter().map(ScopeEntry::param).collect();
                 self.lab = Default::default();
                 for s in substs.iter() {
                     if matches!(s.e.e, E::App { .. }) {
@@ -642,6 +790,103 @@ impl Loader {
         Ok(info)
     }
 
+    fn check_strict_bind(&self, nm: Name, scope: &[ScopeEntry], loc: Loc, me: Name) -> R<()> {
+        let Some(vis) = &self.strict_visible else {
+            return Ok(());
+        };
+        if name_str(nm).starts_with('$') {
+            return Ok(());
+        }
+        if is_builtin_sym_name(nm, &self.globals) {
+            return sem_err(format!("Symbol {} is a built-in operator, and cannot be redefined.", nm), Some(loc), me);
+        }
+        if vis.contains(&nm) || scope.iter().any(|e| e.name == nm) {
+            return sem_err(format!("Multiply-defined symbol '{}' in module {}.", nm, me), Some(loc), me);
+        }
+        Ok(())
+    }
+
+    fn push_bound_checked(&self, scope: &mut Scope, b: &Bound, loc: Loc, me: Name) -> R<()> {
+        if let Some(ns) = &b.names {
+            for &x in ns {
+                self.check_strict_bind(x, scope, loc, me)?;
+                scope.push(ScopeEntry::bound(x));
+            }
+        } else if let Some(t) = &b.tuple {
+            for &x in t {
+                self.check_strict_bind(x, scope, loc, me)?;
+                scope.push(ScopeEntry::bound(x));
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_strict_arg(&mut self, a: N, expected: ExpectedArg, scope: &mut Scope, m: &ModuleInfo) -> R<()> {
+        let me = m.name.unwrap();
+        match expected {
+            ExpectedArg::Exact(0) => {
+                if matches!(a.e, E::Lambda { .. }) {
+                    return sem_err("Expected expression of arity 0, but found LAMBDA operator.".into(), Some(a.loc), me);
+                }
+                self.resolve(a, scope, m)
+            }
+            ExpectedArg::Exact(want) => {
+                if let E::App { name: anm, args: aa, sel, r, .. } = &a.e {
+                    if aa.is_empty() {
+                        a.op_arg.set(true);
+                        self.resolve(a, scope, m)?;
+                        let actual = match r.get() {
+                            Res::Local => scope.iter().rev().find(|e| e.name == *anm).map_or(0, |e| e.arity),
+                            Res::Decl(d) => if d.is_var { 0 } else { d.arity },
+                            Res::Def(d) => d.resolved().params.len(),
+                            Res::None => 0,
+                        };
+                        if actual != want {
+                            return sem_err(format!("Expected arity {} but found operator of arity {}.", want, actual), Some(a.loc), me);
+                        }
+                        return Ok(());
+                    } else if sel.is_some() {
+                        return self.resolve(a, scope, m);
+                    }
+                }
+                if let E::Lambda { params, .. } = &a.e {
+                    self.resolve(a, scope, m)?;
+                    if params.len() != want {
+                        return sem_err(format!("Expected arity {} but found operator of arity {}.", want, params.len()), Some(a.loc), me);
+                    }
+                    return Ok(());
+                }
+                self.resolve(a, scope, m)?;
+                sem_err(format!("Expected arity {} but found operator of arity 0.", want), Some(a.loc), me)
+            }
+            ExpectedArg::AnyOp => {
+                if let E::App { name: anm, args: aa, sel, r, .. } = &a.e {
+                    if aa.is_empty() {
+                        a.op_arg.set(true);
+                        self.resolve(a, scope, m)?;
+                        let actual = match r.get() {
+                            Res::Local => scope.iter().rev().find(|e| e.name == *anm).map_or(0, |e| e.arity),
+                            Res::Decl(d) => if d.is_var { 0 } else { d.arity },
+                            Res::Def(d) => d.resolved().params.len(),
+                            Res::None => 0,
+                        };
+                        if actual == 0 {
+                            return sem_err("Expected an operator argument of arity >= 1, but found arity 0.".into(), Some(a.loc), me);
+                        }
+                        return Ok(());
+                    } else if sel.is_some() {
+                        return self.resolve(a, scope, m);
+                    }
+                }
+                if let E::Lambda { .. } = &a.e {
+                    return self.resolve(a, scope, m);
+                }
+                self.resolve(a, scope, m)?;
+                sem_err("Expected an operator argument of arity >= 1, but found arity 0.".into(), Some(a.loc), me)
+            }
+        }
+    }
+
     fn resolve_bounds(&mut self, bs: &'static [Bound], scope: &mut Scope, m: &ModuleInfo) -> R<()> {
         for b in bs {
             if let Some(s) = &b.set {
@@ -654,6 +899,7 @@ impl Loader {
     fn resolve(&mut self, n: N, scope: &mut Scope, m: &ModuleInfo) -> R<()> {
         n.module.set(m.name);
         let mark = scope.len();
+        let me = m.name.unwrap();
         // a label names the identifiers bound since the enclosing definition or label (SANY checks this where the
         // label is, so that a selector can supply all of them)
         let mut outer = None;
@@ -667,7 +913,7 @@ impl Loader {
                     self.lab.0.iter().find(|b| !ps.contains(b)).map(|b| format!("Label {} must contain formal parameter `{}'.", x, b))
                 };
                 if let Some(msg) = bad {
-                    return sem_err(msg, Some(n.loc), m.name.unwrap());
+                    return sem_err(msg, Some(n.loc), me);
                 }
                 self.lab.1.push(*x);
                 let o = std::mem::take(&mut self.lab);
@@ -675,26 +921,34 @@ impl Loader {
             }
         }
         let lmark = self.lab.0.len();
-        fn push_bound(scope: &mut Scope, b: &Bound) {
-            if let Some(ns) = &b.names {
-                scope.extend(ns.iter().map(|x| (*x, false, None)));
-            } else if let Some(t) = &b.tuple {
-                scope.extend(t.iter().map(|x| (*x, false, None)));
-            }
-        }
         match &n.e {
             E::Num(_) | E::Str(..) | E::Bool(_) | E::At | E::StepRef | E::AssumeProve => {}
             E::App { name: nm, args, sel, r, .. } => {
                 let l = n.loc;
-                let me = m.name.unwrap();
-                if let Some(e) = scope.iter_mut().rev().find(|e| e.0 == *nm) {
+                let strict = self.strict_visible.is_some();
+                let mut local_callee: Option<(Option<&'static DefNode>, Option<&'static Def>)> = None;
+                if let Some(e) = scope.iter_mut().rev().find(|e| e.name == *nm) {
+                    if strict && e.is_inst_prefix {
+                        return sem_err(format!("Operator name {} is incomplete.", nm), Some(l), me);
+                    }
                     if sel.as_ref().map_or(false, |s| s.iter().any(|p| !matches!(p.k, SelK::Name(_)))) {
                         return sem_err(format!("Cannot take subexpression of `{}'.", nm), Some(l), me);
                     }
-                    e.1 = true;
+                    if strict {
+                        let exact = !(args.is_empty() && n.op_arg.get());
+                        if exact && args.len() != e.arity {
+                            return sem_err(
+                                format!("line {}, col {} to line {}, col {} of module {}\n\nThe operator {} requires {} arguments.", l[0], l[1], l[2], l[3], me, nm, e.arity),
+                                Some(l),
+                                me,
+                            );
+                        }
+                        local_callee = Some((e.let_def, e.inst_def));
+                    }
+                    e.used = true;
                     r.set(Res::Local);
-                    if e.2.is_some() {
-                        n.ld.set(e.2);
+                    if e.ld.is_some() {
+                        n.ld.set(e.ld);
                     }
                 } else {
                     // the shortest prefix A!B that is a symbol; what follows it selects a subexpression
@@ -727,7 +981,12 @@ impl Loader {
                     }
                     let (sym, rest, given) = match found {
                         (Some(s), rest, given) => (s, rest, given),
-                        _ => return sem_err(format!("Unknown operator: `{}'.", nm), Some(l), me),
+                        _ => {
+                            if strict && sel.is_none() && m.inst_prefixes.contains(nm) && self.strict_visible.as_ref().map_or(false, |v| v.contains(nm)) {
+                                return sem_err(format!("Operator name {} is incomplete.", nm), Some(l), me);
+                            }
+                            return sem_err(format!("Unknown operator: `{}'.", nm), Some(l), me);
+                        }
                     };
                     let (want, base) = match sym {
                         Sym::Decl(d) => {
@@ -756,44 +1015,72 @@ impl Loader {
                         }
                     }
                 }
-                for a in args {
-                    if let E::App { args: aa, .. } = &a.e {
-                        if aa.is_empty() {
-                            a.op_arg.set(true);
-                        }
+                if strict {
+                    let res = r.get();
+                    for (i, a) in args.iter().enumerate() {
+                        let expected = match res {
+                            Res::Def(d) => expected_def_arg(d, i),
+                            Res::Decl(_) => ExpectedArg::Exact(0),
+                            Res::Local => match local_callee {
+                                Some((Some(dn), _)) => ExpectedArg::Exact(dn.params.get(i).map_or(0, |p| p.arity)),
+                                Some((_, Some(def))) => expected_def_arg(def, i),
+                                _ => ExpectedArg::Exact(0),
+                            },
+                            Res::None => ExpectedArg::Exact(0),
+                        };
+                        self.resolve_strict_arg(a, expected, scope, m)?;
                     }
-                    self.resolve(a, scope, m)?;
+                } else {
+                    for a in args {
+                        if let E::App { args: aa, .. } = &a.e {
+                            if aa.is_empty() {
+                                a.op_arg.set(true);
+                            }
+                        }
+                        self.resolve(a, scope, m)?;
+                    }
                 }
             }
             E::Quant { bounds, body, .. } => {
                 self.resolve_bounds(bounds, scope, m)?;
                 for b in bounds {
-                    push_bound(scope, b);
+                    self.push_bound_checked(scope, b, n.loc, me)?;
                 }
-                self.lab.0.extend(scope[mark..].iter().map(|e| e.0));
+                self.lab.0.extend(scope[mark..].iter().map(|e| e.name));
                 self.resolve(body, scope, m)?;
             }
             E::SetMap { e, bounds } => {
                 self.resolve_bounds(bounds, scope, m)?;
                 for b in bounds {
-                    push_bound(scope, b);
+                    self.push_bound_checked(scope, b, n.loc, me)?;
                 }
-                self.lab.0.extend(scope[mark..].iter().map(|e| e.0));
+                self.lab.0.extend(scope[mark..].iter().map(|e| e.name));
                 self.resolve(e, scope, m)?;
             }
             E::FnDef { bounds, body, recname, is_rec } => {
                 self.resolve_bounds(bounds, scope, m)?;
-                for b in bounds {
-                    push_bound(scope, b);
-                }
-                self.lab.0.extend(scope[mark..].iter().map(|e| e.0));
-                if let Some(rn) = recname {
-                    scope.push((*rn, false, Some(LocalDef::Fn)));
+                if self.strict_visible.is_some() {
+                    if let Some(rn) = recname {
+                        scope.push(ScopeEntry::rec_fn(*rn));
+                    }
+                    let bstart = scope.len();
+                    for b in bounds {
+                        self.push_bound_checked(scope, b, n.loc, me)?;
+                    }
+                    self.lab.0.extend(scope[bstart..].iter().map(|e| e.name));
+                } else {
+                    for b in bounds {
+                        self.push_bound_checked(scope, b, n.loc, me)?;
+                    }
+                    self.lab.0.extend(scope[mark..].iter().map(|e| e.name));
+                    if let Some(rn) = recname {
+                        scope.push(ScopeEntry::rec_fn(*rn));
+                    }
                 }
                 self.resolve(body, scope, m)?;
                 if let Some(rn) = recname {
                     // the innermost entry with that name within this frame
-                    let used = scope[mark..].iter().rev().find(|e| e.0 == *rn).map_or(false, |e| e.1);
+                    let used = scope[mark..].iter().rev().find(|e| e.name == *rn).map_or(false, |e| e.used);
                     is_rec.set(used);
                 }
             }
@@ -801,100 +1088,266 @@ impl Loader {
                 if let Some(s) = &bound.set {
                     self.resolve(s, scope, m)?;
                 }
-                push_bound(scope, bound);
-                self.lab.0.extend(scope[mark..].iter().map(|e| e.0));
+                self.push_bound_checked(scope, bound, n.loc, me)?;
+                self.lab.0.extend(scope[mark..].iter().map(|e| e.name));
                 self.resolve(body, scope, m)?;
             }
             E::SetFilter { bound, pred } => {
                 if let Some(s) = &bound.set {
                     self.resolve(s, scope, m)?;
                 }
-                push_bound(scope, bound);
-                self.lab.0.extend(scope[mark..].iter().map(|e| e.0));
+                self.push_bound_checked(scope, bound, n.loc, me)?;
+                self.lab.0.extend(scope[mark..].iter().map(|e| e.name));
                 self.resolve(pred, scope, m)?;
             }
             E::TQuant { names, body } => {
-                scope.extend(names.iter().map(|x| (*x, false, None)));
-                self.lab.0.extend(scope[mark..].iter().map(|e| e.0));
+                for &x in names {
+                    self.check_strict_bind(x, scope, n.loc, me)?;
+                    scope.push(ScopeEntry::bound(x));
+                }
+                self.lab.0.extend(scope[mark..].iter().map(|e| e.name));
                 self.resolve(body, scope, m)?;
             }
             E::Lambda { params, body } => {
-                scope.extend(params.iter().map(|p| (p.name, false, None)));
-                self.lab.0.extend(scope[mark..].iter().map(|e| e.0));
+                for p in params {
+                    self.check_strict_bind(p.name, scope, n.loc, me)?;
+                    scope.push(ScopeEntry::param(p));
+                }
+                self.lab.0.extend(scope[mark..].iter().map(|e| e.name));
                 self.resolve(body, scope, m)?;
             }
-            E::Let { defs, body } => {
-                let mut names: Vec<Name> = vec![];
-                for d in defs.iter() {
-                    match d {
-                        LetDef::Def(d) => names.push(d.name),
-                        LetDef::Inst(d) => {
-                            if d.inst_defs.get().is_none() {
-                                let im = self.load(d.module, m.name)?;
-                                let mut substs = vec![];
-                                for c in im.consts.iter().chain(im.vars.iter()) {
-                                    let e: N = match d.substs.iter().find(|x| x.0 == c.name) {
-                                        Some(x) => &x.1,
-                                        None => leak(Node::new(d.loc, E::App { name: c.name, args: vec![], sel: None, r: Cell::new(Res::None), implicit: true })),
-                                    };
-                                    substs.push(InstSubst { name: c.name, arity: c.arity, e });
-                                }
-                                let substs = Rc::new(substs);
-                                let mut idefs: Vec<&'static Def> = vec![];
-                                let prefix = d.name.map(|x| name_str(x).to_string()).unwrap_or_else(|| "null".into());
-                                for (nm, sym) in &im.exports.items {
-                                    if let Sym::Def(sd) = sym {
-                                        let mut params = d.params.clone();
-                                        params.extend(sd.params.iter().cloned());
-                                        let mut def = Def::new(name(&format!("{}!{}", prefix, nm)), params, None, m.name.unwrap(), true, sd.loc);
-                                        def.inst = Some(Inst { orig: sd, substs: substs.clone(), nparams: d.params.len(), env_cache: RefCell::new(None) });
-                                        idefs.push(leak(def));
+            E::Let { defs, recs, body } => {
+                if self.strict_visible.is_some() {
+                    let mut pending_rec: HashMap<Name, (usize, Loc)> = HashMap::new();
+                    let mut rec_idx = 0usize;
+                    let process_recs = |loader: &Loader, up_to: usize, rec_idx: &mut usize, pending_rec: &mut HashMap<Name, (usize, Loc)>, scope: &mut Scope| -> R<()> {
+                        while *rec_idx < recs.len() && recs[*rec_idx].0 <= up_to {
+                            let (_, r_params, r_loc) = &recs[*rec_idx];
+                            for p in r_params {
+                                loader.check_strict_bind(p.name, scope, *r_loc, me)?;
+                                pending_rec.insert(p.name, (p.arity, *r_loc));
+                                let match_def = if p.arity == 0 {
+                                    defs[up_to..].iter().find_map(|ld| match ld {
+                                        LetDef::Def(dn) if dn.name == p.name && dn.params.is_empty() => Some(dn),
+                                        _ => None,
+                                    })
+                                } else {
+                                    None
+                                };
+                                scope.push(ScopeEntry {
+                                    name: p.name,
+                                    used: false,
+                                    ld: match_def.map(LocalDef::Let),
+                                    arity: p.arity,
+                                    let_def: match_def,
+                                    inst_def: None,
+                                    is_inst_prefix: false,
+                                });
+                            }
+                            *rec_idx += 1;
+                        }
+                        Ok(())
+                    };
+                    for (idx, d) in defs.iter().enumerate() {
+                        process_recs(self, idx, &mut rec_idx, &mut pending_rec, scope)?;
+                        match d {
+                            LetDef::Def(d) => {
+                                let was_rec = if let Some((rec_arity, _)) = pending_rec.remove(&d.name) {
+                                    if d.params.len() != rec_arity {
+                                        return sem_err(
+                                            format!("Definition of {} has different arity than its RECURSIVE declaration.", d.name),
+                                            Some(d.loc),
+                                            me,
+                                        );
                                     }
+                                    if let Some(e) = scope[mark..].iter_mut().rev().find(|e| e.name == d.name) {
+                                        e.let_def = Some(d);
+                                        if d.params.is_empty() {
+                                            e.ld = Some(LocalDef::Let(d));
+                                        }
+                                    }
+                                    true
+                                } else {
+                                    self.check_strict_bind(d.name, scope, d.loc, me)?;
+                                    false
+                                };
+                                let s = scope.len();
+                                for p in &d.params {
+                                    if p.name == d.name {
+                                        return sem_err(format!("Operator {} already defined or declared.", d.name), Some(d.loc), me);
+                                    }
+                                    self.check_strict_bind(p.name, scope, d.loc, me)?;
+                                    scope.push(ScopeEntry::param(p));
                                 }
-                                let _ = d.inst_substs.set(substs);
-                                let _ = d.inst_defs.set(idefs);
-                            }
-                            for x in d.inst_defs.get().unwrap() {
-                                names.push(x.name);
-                            }
-                        }
-                    }
-                }
-                let let_start = scope.len();
-                scope.extend(names.iter().map(|x| (*x, false, None)));
-                for d in defs.iter() {
-                    if let LetDef::Def(d) = d {
-                        if d.params.is_empty() {
-                            if let Some(e) = scope[let_start..].iter_mut().rev().find(|e| e.0 == d.name) {
-                                e.2 = Some(LocalDef::Let(d));
-                            }
-                        }
-                    }
-                }
-                let s = scope.len();
-                for d in defs.iter() {
-                    match d {
-                        LetDef::Inst(d) => {
-                            scope.extend(d.params.iter().map(|p| (p.name, false, None)));
-                            for x in d.inst_substs.get().unwrap().iter() {
-                                if matches!(x.e.e, E::App { .. }) {
-                                    x.e.op_arg.set(true);
+                                let o = std::mem::take(&mut self.lab);
+                                self.resolve(&d.body, scope, m)?;
+                                self.lab = o;
+                                scope.truncate(s);
+                                if !was_rec {
+                                    scope.push(ScopeEntry {
+                                        name: d.name,
+                                        used: false,
+                                        ld: if d.params.is_empty() { Some(LocalDef::Let(d)) } else { None },
+                                        arity: d.params.len(),
+                                        let_def: Some(d),
+                                        inst_def: None,
+                                        is_inst_prefix: false,
+                                    });
                                 }
-                                self.resolve(x.e, scope, m)?;
                             }
-                            scope.truncate(s);
-                        }
-                        LetDef::Def(d) => {
-                            scope.extend(d.params.iter().map(|p| (p.name, false, None)));
-                            let o = std::mem::take(&mut self.lab);
-                            self.resolve(&d.body, scope, m)?;
-                            self.lab = o;
-                            // keep `used` marks of outer names; drop the parameter frame
-                            scope.truncate(s);
+                            LetDef::Inst(d) => {
+                                if let Some(prefix) = d.name {
+                                    self.check_strict_bind(prefix, scope, d.loc, me)?;
+                                }
+                                if d.inst_defs.get().is_none() {
+                                    let im = self.load(d.module, m.name)?;
+                                    for (sn, _) in &d.substs {
+                                        if !im.consts.iter().any(|c| c.name == *sn) && !im.vars.iter().any(|v| v.name == *sn) {
+                                            return sem_err(
+                                                format!("Substitution target '{}' is not a CONSTANT or VARIABLE of module {}", sn, d.module),
+                                                Some(d.loc),
+                                                me,
+                                            );
+                                        }
+                                    }
+                                    let mut substs = vec![];
+                                    for c in im.consts.iter().chain(im.vars.iter()) {
+                                        let e: N = match d.substs.iter().find(|x| x.0 == c.name) {
+                                            Some(x) => &x.1,
+                                            None => leak(Node::new(d.loc, E::App { name: c.name, args: vec![], sel: None, r: Cell::new(Res::None), implicit: true })),
+                                        };
+                                        substs.push(InstSubst { name: c.name, arity: c.arity, e });
+                                    }
+                                    let substs = Rc::new(substs);
+                                    let mut idefs: Vec<&'static Def> = vec![];
+                                    let prefix = d.name.map(|x| name_str(x).to_string()).unwrap_or_else(|| "null".into());
+                                    for (nm, sym) in &im.exports.items {
+                                        if let Sym::Def(sd) = sym {
+                                            let mut params = d.params.clone();
+                                            params.extend(sd.params.iter().cloned());
+                                            let mut def = Def::new(name(&format!("{}!{}", prefix, nm)), params, None, me, true, sd.loc);
+                                            def.inst = Some(Inst { orig: sd, substs: substs.clone(), nparams: d.params.len(), env_cache: RefCell::new(None) });
+                                            idefs.push(leak(def));
+                                        }
+                                    }
+                                    let _ = d.inst_substs.set(substs);
+                                    let _ = d.inst_defs.set(idefs);
+                                }
+                                let s = scope.len();
+                                for p in &d.params {
+                                    if d.name == Some(p.name) {
+                                        return sem_err(format!("Operator {} already defined or declared.", p.name), Some(d.loc), me);
+                                    }
+                                    self.check_strict_bind(p.name, scope, d.loc, me)?;
+                                    scope.push(ScopeEntry::param(p));
+                                }
+                                for x in d.inst_substs.get().unwrap().iter() {
+                                    self.resolve_strict_arg(x.e, ExpectedArg::Exact(x.arity), scope, m)?;
+                                }
+                                scope.truncate(s);
+                                if let Some(prefix) = d.name {
+                                    scope.push(ScopeEntry {
+                                        name: prefix,
+                                        used: false,
+                                        ld: None,
+                                        arity: 0,
+                                        let_def: None,
+                                        inst_def: None,
+                                        is_inst_prefix: true,
+                                    });
+                                }
+                                for def in d.inst_defs.get().unwrap() {
+                                    scope.push(ScopeEntry {
+                                        name: def.name,
+                                        used: false,
+                                        ld: None,
+                                        arity: def.params.len(),
+                                        let_def: None,
+                                        inst_def: Some(*def),
+                                        is_inst_prefix: false,
+                                    });
+                                }
+                            }
                         }
                     }
+                    process_recs(self, defs.len(), &mut rec_idx, &mut pending_rec, scope)?;
+                    if let Some((nm, (_, loc))) = pending_rec.into_iter().next() {
+                        return sem_err(format!("Symbol {} declared in RECURSIVE statement but not defined.", nm), Some(loc), me);
+                    }
+                    self.resolve(body, scope, m)?;
+                } else {
+                    let mut names: Vec<Name> = vec![];
+                    for d in defs.iter() {
+                        match d {
+                            LetDef::Def(d) => names.push(d.name),
+                            LetDef::Inst(d) => {
+                                if d.inst_defs.get().is_none() {
+                                    let im = self.load(d.module, m.name)?;
+                                    let mut substs = vec![];
+                                    for c in im.consts.iter().chain(im.vars.iter()) {
+                                        let e: N = match d.substs.iter().find(|x| x.0 == c.name) {
+                                            Some(x) => &x.1,
+                                            None => leak(Node::new(d.loc, E::App { name: c.name, args: vec![], sel: None, r: Cell::new(Res::None), implicit: true })),
+                                        };
+                                        substs.push(InstSubst { name: c.name, arity: c.arity, e });
+                                    }
+                                    let substs = Rc::new(substs);
+                                    let mut idefs: Vec<&'static Def> = vec![];
+                                    let prefix = d.name.map(|x| name_str(x).to_string()).unwrap_or_else(|| "null".into());
+                                    for (nm, sym) in &im.exports.items {
+                                        if let Sym::Def(sd) = sym {
+                                            let mut params = d.params.clone();
+                                            params.extend(sd.params.iter().cloned());
+                                            let mut def = Def::new(name(&format!("{}!{}", prefix, nm)), params, None, me, true, sd.loc);
+                                            def.inst = Some(Inst { orig: sd, substs: substs.clone(), nparams: d.params.len(), env_cache: RefCell::new(None) });
+                                            idefs.push(leak(def));
+                                        }
+                                    }
+                                    let _ = d.inst_substs.set(substs);
+                                    let _ = d.inst_defs.set(idefs);
+                                }
+                                for x in d.inst_defs.get().unwrap() {
+                                    names.push(x.name);
+                                }
+                            }
+                        }
+                    }
+                    let let_start = scope.len();
+                    scope.extend(names.iter().map(|x| ScopeEntry::bound(*x)));
+                    for d in defs.iter() {
+                        if let LetDef::Def(d) = d {
+                            if d.params.is_empty() {
+                                if let Some(e) = scope[let_start..].iter_mut().rev().find(|e| e.name == d.name) {
+                                    e.ld = Some(LocalDef::Let(d));
+                                }
+                            }
+                        }
+                    }
+                    let s = scope.len();
+                    for d in defs.iter() {
+                        match d {
+                            LetDef::Inst(d) => {
+                                scope.extend(d.params.iter().map(ScopeEntry::param));
+                                for x in d.inst_substs.get().unwrap().iter() {
+                                    if matches!(x.e.e, E::App { .. }) {
+                                        x.e.op_arg.set(true);
+                                    }
+                                    self.resolve(x.e, scope, m)?;
+                                }
+                                scope.truncate(s);
+                            }
+                            LetDef::Def(d) => {
+                                scope.extend(d.params.iter().map(ScopeEntry::param));
+                                let o = std::mem::take(&mut self.lab);
+                                self.resolve(&d.body, scope, m)?;
+                                self.lab = o;
+                                // keep `used` marks of outer names; drop the parameter frame
+                                scope.truncate(s);
+                            }
+                        }
+                    }
+                    self.resolve(body, scope, m)?;
                 }
-                self.resolve(body, scope, m)?;
             }
             E::Case { arms, other } => {
                 for (c, e) in arms {
@@ -965,7 +1418,7 @@ fn find_label(at: (N, usize), x: Name, lets: &mut Vec<&'static [LetDef]>) -> Opt
             return if *l == x { Some((n, i + 1)) } else { None };
         }
     }
-    if let E::Let { defs, body } = &n.e {
+    if let E::Let { defs, body, .. } = &n.e {
         lets.push(defs);
         let r = find_label((body, 0), x, lets);
         if r.is_none() {
@@ -1084,7 +1537,7 @@ fn sub_def(full: Name, d: &'static Def, parts: &'static [Sel], exact: bool) -> R
             Ok(sets[arg(p, sets.len())?])
         };
         let next: N = match &n.e {
-            E::Let { defs, body } => {
+            E::Let { defs, body, .. } => {
                 if arg(p, 1).is_err() {
                     return Err("A LET/IN expression has only one operand.".into());
                 }
@@ -1145,7 +1598,7 @@ fn sub_def(full: Name, d: &'static Def, parts: &'static [Sel], exact: bool) -> R
     }
     let module = e.module.get().or(Some(d.module));
     for defs in lets.into_iter().rev() {
-        e = leak(Node::new(e.loc, E::Let { defs, body: e }));
+        e = leak(Node::new(e.loc, E::Let { defs, recs: &[], body: e }));
         e.module.set(module);
     }
     Ok(leak(Def::new(full, params, Some(e), d.module, true, d.loc)))
@@ -1257,7 +1710,7 @@ fn level_of_inner(
             up!(pred);
         }
         E::Lambda { body, .. } => up!(body),
-        E::Let { defs, body } => {
+        E::Let { defs, body, .. } => {
             for d in defs.iter() {
                 if let LetDef::Def(d) = d {
                     up!(&d.body);
@@ -1480,7 +1933,7 @@ pub fn for_children(n: N, f: &mut dyn FnMut(N)) {
                 f(o);
             }
         }
-        E::Let { defs, body } => {
+        E::Let { defs, body, .. } => {
             for d in defs.iter() {
                 match d {
                     LetDef::Def(d) => f(&d.body),
@@ -1611,7 +2064,7 @@ pub fn let_closed(d: &'static DefNode) -> bool {
                 bound.extend(params.iter().map(|p| p.name));
                 ok(body, bound)
             }
-            E::Let { defs, body } => {
+            E::Let { defs, body, .. } => {
                 let mut all = true;
                 for d in defs.iter() {
                     match d {
