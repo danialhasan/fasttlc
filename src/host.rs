@@ -1,33 +1,37 @@
 //! Everything the checker needs from its environment. The core never touches the file system, the
 //! clock or processes directly, so the same code runs natively and as WebAssembly.
+use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-static JSON_MODE: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static JSON_MODE: Cell<bool> = const { Cell::new(false) };
+}
 
-/// Enables or disables JSON output mode. When enabled, specification output (`Print` / `PrintT`)
-/// is routed via `Host::eprint` (stderr in `NativeHost`) so machine-readable JSON on stdout is
-/// never corrupted.
+/// Enables or disables JSON output mode on the current thread. When enabled, specification output
+/// (`Print` / `PrintT`) is routed via `Host::eprint` (stderr in `NativeHost`) so machine-readable
+/// JSON on stdout is never corrupted.
 pub fn set_json_mode(on: bool) {
-    JSON_MODE.store(on, Ordering::Relaxed);
+    JSON_MODE.with(|m| m.set(on));
 }
 
-/// Returns whether JSON output mode is currently enabled.
+/// Returns whether JSON output mode is currently enabled on the current thread.
 pub fn is_json_mode() -> bool {
-    JSON_MODE.load(Ordering::Relaxed)
+    JSON_MODE.with(|m| m.get())
 }
 
-/// RAII guard that activates a JSON output mode setting and restores the previous state on drop.
+/// RAII guard that activates a thread-local JSON output mode setting and restores the previous
+/// state on drop.
 pub struct JsonModeGuard(bool);
 impl JsonModeGuard {
     pub fn enter(on: bool) -> Self {
-        let prev = JSON_MODE.swap(on, Ordering::Relaxed);
+        let prev = JSON_MODE.with(|m| m.replace(on));
         JsonModeGuard(prev)
     }
 }
 impl Drop for JsonModeGuard {
     fn drop(&mut self) {
-        JSON_MODE.store(self.0, Ordering::Relaxed);
+        let prev = self.0;
+        JSON_MODE.with(|m| m.set(prev));
     }
 }
 

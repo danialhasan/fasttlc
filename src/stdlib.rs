@@ -5,36 +5,64 @@ use crate::eval::{Evaluator, RegKey, StateRef};
 use crate::intern::*;
 use crate::modules::*;
 use crate::value::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
-use std::sync::{OnceLock, RwLock};
 
-// ---- configurable JVM `-D` system properties (`TLCGet("-D...")`) ----
+// ---- configurable thread-local JVM `-D` system properties (`TLCGet("-D...")`) ----
 
-static JVM_PROPS: OnceLock<RwLock<BTreeMap<String, String>>> = OnceLock::new();
-
-fn jvm_props() -> &'static RwLock<BTreeMap<String, String>> {
-    JVM_PROPS.get_or_init(|| RwLock::new(BTreeMap::new()))
+thread_local! {
+    static JVM_PROPS: RefCell<BTreeMap<String, String>> = const { RefCell::new(BTreeMap::new()) };
+    static JVM_PROPS_BOUND: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Replaces the configured `-D` JVM system properties (keys stored without leading `-D`).
-pub fn set_jvm_props(props: BTreeMap<String, String>) {
-    if let Ok(mut guard) = jvm_props().write() {
-        *guard = props;
+fn jvm_props_bound() -> bool {
+    JVM_PROPS_BOUND.with(|b| b.get())
+}
+
+/// Returns a snapshot of the current thread's configured `-D` JVM system properties.
+pub fn snapshot_jvm_props() -> BTreeMap<String, String> {
+    JVM_PROPS.with(|cell| cell.borrow().clone())
+}
+
+/// RAII guard that binds thread-local `-D` JVM properties for its lifetime and restores the
+/// previous thread-local map on drop.
+pub struct JvmPropsGuard {
+    prev: BTreeMap<String, String>,
+    prev_bound: bool,
+}
+impl JvmPropsGuard {
+    pub fn enter(props: BTreeMap<String, String>) -> Self {
+        let prev = JVM_PROPS.with(|cell| cell.replace(props));
+        let prev_bound = JVM_PROPS_BOUND.with(|b| b.replace(true));
+        JvmPropsGuard { prev, prev_bound }
+    }
+}
+impl Drop for JvmPropsGuard {
+    fn drop(&mut self) {
+        let prev = std::mem::take(&mut self.prev);
+        JVM_PROPS.with(|cell| *cell.borrow_mut() = prev);
+        JVM_PROPS_BOUND.with(|b| b.set(self.prev_bound));
     }
 }
 
-/// Sets a single `-D` JVM system property (`key` may include or omit the leading `-D`).
+/// Replaces the configured `-D` JVM system properties on the current thread (keys stored without leading `-D`).
+pub fn set_jvm_props(props: BTreeMap<String, String>) {
+    JVM_PROPS.with(|cell| *cell.borrow_mut() = props);
+    JVM_PROPS_BOUND.with(|b| b.set(true));
+}
+
+/// Sets a single `-D` JVM system property on the current thread (`key` may include or omit the leading `-D`).
 pub fn set_jvm_prop(key: &str, value: impl Into<String>) {
     let k = key.strip_prefix("-D").unwrap_or(key);
-    if let Ok(mut guard) = jvm_props().write() {
-        guard.insert(k.to_string(), value.into());
-    }
+    JVM_PROPS.with(|cell| {
+        cell.borrow_mut().insert(k.to_string(), value.into());
+    });
+    JVM_PROPS_BOUND.with(|b| b.set(true));
 }
 
-/// Parses and stores a raw `-Dkey=value` or `-Dkey` CLI argument.
+/// Parses and stores a raw `-Dkey=value` or `-Dkey` CLI argument on the current thread.
 /// Also syncs `tlc2.tool.impl.Tool.cdot=true` into `crate::eval::CDOT`.
 pub fn parse_jvm_prop_arg(arg: &str) -> bool {
     let Some(rest) = arg.strip_prefix("-D") else {
@@ -54,17 +82,16 @@ pub fn parse_jvm_prop_arg(arg: &str) -> bool {
     true
 }
 
-/// Clears all configured `-D` JVM system properties.
+/// Clears all configured `-D` JVM system properties on the current thread.
 pub fn clear_jvm_props() {
-    if let Ok(mut guard) = jvm_props().write() {
-        guard.clear();
-    }
+    JVM_PROPS.with(|cell| cell.borrow_mut().clear());
+    JVM_PROPS_BOUND.with(|b| b.set(false));
 }
 
-/// Reads a configured `-D` JVM system property (`key` may include or omit the leading `-D`).
+/// Reads a configured `-D` JVM system property on the current thread (`key` may include or omit the leading `-D`).
 pub fn get_jvm_prop(key: &str) -> Option<String> {
     let k = key.strip_prefix("-D").unwrap_or(key);
-    jvm_props().read().ok().and_then(|g| g.get(k).cloned())
+    JVM_PROPS.with(|cell| cell.borrow().get(k).cloned())
 }
 
 // ---- TLCExt!CounterExample & TLCExt!Trace thread-local hooks ----
@@ -168,23 +195,14 @@ fn eval_trace(ev: &Evaluator) -> R<Value> {
     }
     let var_names = ev.var_names.borrow();
     if prime {
-        let nxt_opt = ev.nxt.borrow().clone();
-        let Some(nxt) = nxt_opt else {
-            return fail("Trace is not available in this context.".into());
+        // `K::Prime` swaps the next state into `ev.cur` (leaving `ev.nxt == None`), so `cur`
+        // holds the successor state while `ACTIVE_TRACE_PREFIX` holds the predecessor prefix of
+        // length `level` ending at the unprimed state.
+        let nxt_rec = state_to_record(&var_names, &cur);
+        let mut tr = match ACTIVE_TRACE_PREFIX.with(|cell| cell.borrow().clone()) {
+            Some((_, prefix)) if prefix.len() as i64 == level => prefix,
+            _ => return fail("Trace is not available in this context.".into()),
         };
-        if n > 0 && !nxt.all_defined(n) {
-            return fail("Trace is not available in this context.".into());
-        }
-        let nxt_rec = state_to_record(&var_names, &nxt);
-        let base = if level <= 1 {
-            vec![state_to_record(&var_names, &cur)]
-        } else {
-            match ACTIVE_TRACE_PREFIX.with(|cell| cell.borrow().clone()) {
-                Some((_, prefix)) if prefix.len() as i64 == level => prefix,
-                _ => return fail("Trace is not available in this context.".into()),
-            }
-        };
-        let mut tr = base;
         tr.push(nxt_rec);
         return Ok(tuple_of(tr));
     }
@@ -895,7 +913,15 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
                     n
                 ));
             }
-            return Ok(mk_str(&String::from_utf16_lossy(&units[(m - 1) as usize..n as usize])));
+            return match String::from_utf16(&units[(m - 1) as usize..n as usize]) {
+                Ok(sub) => Ok(mk_str(&sub)),
+                Err(_) => fail(format!(
+                    "SubSeq({}, {}, {}) splits a UTF-16 surrogate pair; unpaired surrogates cannot be represented without loss.",
+                    fmt(&a[0]),
+                    m,
+                    n
+                )),
+            };
         }
         let (s, m, n) = (seq(&a[0], "SubSeq", 0)?, int(&a[1], "SubSeq", 1)?, int(&a[2], "SubSeq", 2)?);
         if m > n {
@@ -972,8 +998,9 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         ev.st_touch.set(ev.st_touch.get() + 1); // never a constant: definitions using it must not be cached
         if let Value::Str(k) = &a[0] {
             let key = string(*k);
-            // the registers and the search statistics depend on the order of exploration
-            if !(matches!(&*key, "level" | "revision" | "spec") || key.starts_with("-D")) {
+            // the registers and the search statistics depend on the order of exploration;
+            // `-D` properties are thread-local so an unbound worker thread falls back safely to sequential
+            if !(matches!(&*key, "level" | "revision" | "spec") || (key.starts_with("-D") && jvm_props_bound())) {
                 worker_impure("TLCGet");
             }
             // A specification that asks for the configuration (the number of workers, as a rule to
@@ -1216,6 +1243,9 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     });
     m.op("Trace", 0, |ev, _| {
         ev.st_touch.set(ev.st_touch.get() + 1);
+        if ev.prime_depth.get() > 0 {
+            ev.pr_touch.set(ev.pr_touch.get() + 1);
+        }
         worker_impure("Trace");
         eval_trace(ev)
     });
@@ -1576,7 +1606,10 @@ fn read_text(path: &str) -> R<String> {
         return fail(format!("{} (No such file or directory)", path));
     }
     match h.read_file(path) {
-        Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
+        Ok(b) => match String::from_utf8(b) {
+            Ok(s) => Ok(s),
+            Err(e) => fail(format!("{} (invalid UTF-8: {})", path, e)),
+        },
         Err(e) => fail(e),
     }
 }
@@ -1968,7 +2001,13 @@ fn overrides() -> Vec<Ov> {
         if let Value::Str(s) = &a[0] {
             let mut u: Vec<u16> = string(*s).encode_utf16().collect();
             u.pop();
-            return Ok(mk_str(&String::from_utf16_lossy(&u)));
+            return match String::from_utf16(&u) {
+                Ok(sub) => Ok(mk_str(&sub)),
+                Err(_) => fail(format!(
+                    "Front({}) splits a UTF-16 surrogate pair; unpaired surrogates cannot be represented without loss.",
+                    fmt(&a[0])
+                )),
+            };
         }
         let s = seq(&a[0], "Front", 0)?;
         Ok(tuple_of(if s.is_empty() { vec![] } else { s[..s.len() - 1].to_vec() }))

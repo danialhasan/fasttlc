@@ -130,7 +130,25 @@ pub struct Liveness<'a, 'b> {
     bp_angles: Vec<Option<crate::bitpack::BpLiveAngle>>,
     enabled_nxt: std::cell::RefCell<Option<StateRef>>,
     groups: Option<Vec<Group>>,
+    uses_trace: bool,
+    var_names: Vec<Name>,
     pub tautology: bool,
+}
+
+struct LevelGuard {
+    ev: &'static Evaluator,
+    prev: i64,
+}
+impl LevelGuard {
+    fn enter(ev: &'static Evaluator) -> Self {
+        let prev = ev.stats.level.get();
+        LevelGuard { ev, prev }
+    }
+}
+impl Drop for LevelGuard {
+    fn drop(&mut self) {
+        self.ev.stats.level.set(self.prev);
+    }
 }
 
 impl<'a, 'b> Liveness<'a, 'b> {
@@ -156,8 +174,26 @@ impl<'a, 'b> Liveness<'a, 'b> {
             bp_angles: vec![],
             enabled_nxt: std::cell::RefCell::new(None),
             groups: None,
+            uses_trace: false,
+            var_names: vec![],
             tautology: false,
         }
+    }
+
+    fn bind_trace_for_state(&self, s: usize) {
+        if !self.uses_trace {
+            return;
+        }
+        let steps = if s < self.checker.parent.len() {
+            self.checker.trace_to(s)
+        } else {
+            vec![TraceStep { state: self.checker.state_at(s), action: None, id: s as i64 }]
+        };
+        let lvl = steps.len() as i64;
+        let prefix: Vec<Value> = steps.iter().map(|st| crate::stdlib::state_to_record(&self.var_names, &st.state)).collect();
+        let st = steps.last().map(|st| st.state.clone()).unwrap_or_else(|| self.checker.state_at(s));
+        self.checker.ev.stats.level.set(lvl);
+        crate::stdlib::set_trace_prefix(st, prefix);
     }
 
     fn mk_always(&self, a: L) -> L {
@@ -190,8 +226,9 @@ impl<'a, 'b> Liveness<'a, 'b> {
         let ev = self.model.ev;
         ev.set_state(&StateData::blank(0), None);
         ev.init_mode.set(false);
+        let prev_touch = ev.st_touch.get();
         match ev.eval(e, ctx) {
-            Ok(Value::Bool(b)) => Some(b),
+            Ok(Value::Bool(b)) if ev.st_touch.get() == prev_touch => Some(b),
             _ => None,
         }
     }
@@ -690,6 +727,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
                             }
                         }
                     }
+                    self.bind_trace_for_state(s);
                     let v = self.eval_atom(id, &c.state_at(s), None)?;
                     self.state_cache[id][s] = if v { 2 } else { 1 };
                     return Ok(v);
@@ -718,6 +756,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
                     Some(t) => t,
                     None => c.state_at(self.e_to[e] as usize),
                 };
+                self.bind_trace_for_state(s);
                 let v = self.eval_atom(id, &c.state_at(s), Some(&next))?;
                 self.edge_cache[id][e] = if v { 2 } else { 1 };
                 Ok(v)
@@ -1517,6 +1556,7 @@ struct OnflyGroup {
 pub struct Onfly {
     atoms: Vec<Atom>,
     groups: Vec<OnflyGroup>,
+    uses_trace: bool,
 }
 const NO_PAIR: u32 = u32::MAX;
 
@@ -1587,6 +1627,7 @@ impl OnflyGroup {
         }
         let s = load(ck, sid);
         let mut stack: Vec<(u32, u32)> = vec![];
+        live.bind_trace_for_state(sid);
         for (p, parent) in cand {
             if self.consistent(live, p, &s)? {
                 let m = self.add(sid, parent);
@@ -1612,6 +1653,7 @@ impl OnflyGroup {
                         continue;
                     }
                     let us = if u == sid { s.clone() } else { load(ck, u) };
+                    live.bind_trace_for_state(u);
                     if self.consistent(live, q, &us)? {
                         let m2 = self.add(u, m);
                         if self.to_sink[q as usize] {
@@ -1634,6 +1676,12 @@ pub(crate) fn expanded(ck: &mut Checker, sid: usize, load: &mut dyn FnMut(&Check
     let c: &Checker = ck;
     let mut live = Liveness::new(c.model, c);
     live.atoms = std::mem::take(&mut of.atoms);
+    live.uses_trace = of.uses_trace;
+    if live.uses_trace {
+        live.var_names = c.model.vars.iter().map(|v| v.name).collect();
+    }
+    let _trace_guard = if live.uses_trace { Some(crate::stdlib::TracePrefixGuard::enter()) } else { None };
+    let _level_guard = if live.uses_trace { Some(LevelGuard::enter(c.ev)) } else { None };
     let mut found: R<Option<CheckResult>> = Ok(None);
     for g in of.groups.iter_mut() {
         match g.step(&live, c, sid, load) {
@@ -1755,7 +1803,7 @@ fn expr_uses_trace(n: N, seen: &mut HashSet<usize>) -> bool {
     found
 }
 
-fn model_uses_trace(model: &Model) -> bool {
+pub(crate) fn model_uses_trace(model: &Model) -> bool {
     let mut seen = HashSet::new();
     let preds = model
         .inits
@@ -1954,35 +2002,38 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
     }
     let mut result = {
         let _trace_prefix_guard = crate::stdlib::TracePrefixGuard::enter();
-        let _trace_tracker_guard = if uses_trace {
-            checker.live_next = 0;
-            let var_names: Vec<Name> = model.vars.iter().map(|v| v.name).collect();
-            Some(TraceTrackerGuard::enter(TraceTrackerState { real_live_next, var_names }))
-        } else {
-            None
+        let mut result = {
+            let _trace_tracker_guard = if uses_trace {
+                checker.live_next = 0;
+                let var_names: Vec<Name> = model.vars.iter().map(|v| v.name).collect();
+                Some(TraceTrackerGuard::enter(TraceTrackerState { real_live_next, var_names }))
+            } else {
+                None
+            };
+            checker.run(events)
         };
-        checker.run(events)
-    };
-    checker.live_next = usize::MAX;
-    checker.onfly = None;
-    if let Some(p) = checker.live.take() {
-        prepared = Some(p);
-    }
-    if result.status == "ok" && branches > 0 {
-        if lncheck == LnCheck::Off {
-            events.liveness("off", branches, checker.depth, checker.generated, checker.state_count() as u64);
-        } else {
-            events.liveness("start", branches, checker.depth, checker.generated, checker.state_count() as u64);
-            match prepared.take().unwrap().check_upto(model, &checker, checker.state_count()) {
-                Ok(Some(r)) => result = r,
-                Ok(None) => {}
-                Err(e) => result = checker.error(checker.describe_err(&e, true), None),
-            }
-            if result.status == "ok" {
-                events.liveness("end", branches, checker.depth, checker.generated, checker.state_count() as u64);
+        checker.live_next = usize::MAX;
+        checker.onfly = None;
+        if let Some(p) = checker.live.take() {
+            prepared = Some(p);
+        }
+        if result.status == "ok" && branches > 0 {
+            if lncheck == LnCheck::Off {
+                events.liveness("off", branches, checker.depth, checker.generated, checker.state_count() as u64);
+            } else {
+                events.liveness("start", branches, checker.depth, checker.generated, checker.state_count() as u64);
+                match prepared.take().unwrap().check_upto(model, &checker, checker.state_count()) {
+                    Ok(Some(r)) => result = r,
+                    Ok(None) => {}
+                    Err(e) => result = checker.error(checker.describe_err(&e, true), None),
+                }
+                if result.status == "ok" {
+                    events.liveness("end", branches, checker.depth, checker.generated, checker.state_count() as u64);
+                }
             }
         }
-    }
+        result
+    };
     if !model.postconditions.is_empty() {
         if result.status == "ok" {
             if let Some(r) = check_postconditions_with(model, &checker, None) {
@@ -2047,6 +2098,7 @@ pub struct PreparedLiveness {
     atom_ids: HashMap<(usize, usize), usize>,
     groups: Vec<Group>,
     pub branches: usize,
+    uses_trace: bool,
     /// what `check_upto` keeps from one check of a growing graph to the next: the graph and the values
     /// of the predicates on its states and edges
     kept: Kept,
@@ -2083,7 +2135,8 @@ impl PreparedLiveness {
             r.print_summary = false;
             return Err(r);
         }
-        Ok(Some(PreparedLiveness { atoms: live.atoms, atom_ids: live.atom_ids, groups: live.groups.take().unwrap_or_default(), branches, kept: Kept::default() }))
+        let uses_trace = model_uses_trace(model);
+        Ok(Some(PreparedLiveness { atoms: live.atoms, atom_ids: live.atom_ids, groups: live.groups.take().unwrap_or_default(), branches, uses_trace, kept: Kept::default() }))
     }
 
     /// The branches whose counterexamples can end in a finite prefix (see `Onfly`); None if there are none.
@@ -2117,7 +2170,7 @@ impl PreparedLiveness {
         if groups.is_empty() {
             return None;
         }
-        Some(Box::new(Onfly { atoms: self.atoms.clone(), groups }))
+        Some(Box::new(Onfly { atoms: self.atoms.clone(), groups, uses_trace: self.uses_trace }))
     }
 
     /// Checks the graph recorded in `checker` (states, successors, initial states). Nothing is carried
@@ -2139,6 +2192,12 @@ impl PreparedLiveness {
         let mut live = Liveness::new(model, checker);
         live.atoms = std::mem::take(&mut self.atoms);
         live.atom_ids = std::mem::take(&mut self.atom_ids);
+        live.uses_trace = self.uses_trace;
+        if live.uses_trace {
+            live.var_names = model.vars.iter().map(|v| v.name).collect();
+        }
+        let _trace_guard = if self.uses_trace { Some(crate::stdlib::TracePrefixGuard::enter()) } else { None };
+        let _level_guard = if self.uses_trace { Some(LevelGuard::enter(checker.ev)) } else { None };
         let k = std::mem::take(&mut self.kept);
         live.s = k.s;
         live.e_start = k.e_start;
@@ -2176,6 +2235,7 @@ impl PreparedLiveness {
                 }
                 for s in 0..live.s {
                     if live.state_cache[id][s] == 0 {
+                        live.bind_trace_for_state(s);
                         let st = checker.state_at(s);
                         match live.eval_atom(id, &st, None) {
                             Ok(v) => live.state_cache[id][s] = if v { 2 } else { 1 },
