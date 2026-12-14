@@ -111,31 +111,51 @@ pub struct ParConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentFull;
 
+/// 128-bit state fingerprint (two independent 64-bit lanes).
+pub type Fp128 = Word128;
+
 /// Cache-line-padded per-segment occupancy counter (prevents false sharing during parallel claim).
 #[repr(align(64))]
 struct SegCount(AtomicUsize);
 
-/// Open-addressing hash set of 64-bit fingerprints mapping to state ids.
+/// Single 128-bit key slot (`lo == 0` marks an empty slot; fingerprints with `lo == 0` live in the
+/// dedicated out-of-band `zero_lo` bucket so NO 128-bit fingerprint can ever alias another).
+#[repr(C, align(16))]
+struct Key128 {
+    lo: AtomicU64,
+    hi: AtomicU64,
+}
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct RawKey128(u64, u64);
+
+/// Open-addressing hash set of 128-bit fingerprints mapping to state ids.
 ///
 /// One thread writes it while others may read it (the parallel search merges a level while the workers
-/// still look fingerprints up): a slot's id is stored before its key, which is stored with release
-/// ordering and read with acquire ordering, so a reader that finds a key finds its id. Growing needs
-/// `&mut`, so no reader is left; `put_shared` refuses to insert when it would have to grow.
+/// still look fingerprints up): a slot's `hi` and `id` are stored before its non-zero `lo`, which is
+/// stored with release ordering and read with acquire ordering, so a reader that sees a non-zero `lo`
+/// observes both the full 128-bit key and its id with zero torn reads. Fingerprints with `lo == 0`
+/// (including `(0, 0)`) are stored in a dedicated out-of-band bucket (`zero_lo`) so no sentinel key
+/// can ever collide with a real fingerprint. Growing needs `&mut`, so no reader is left; `put_shared`
+/// refuses to insert when it would have to grow.
 ///
-/// A large set is cut in `SEGMENTS` segments of consecutive slots, by the top bits of the fingerprint
+/// A large set is cut in `SEGMENTS` segments of consecutive slots, by the top bits of `fp.lo`
 /// (`segment`, the same whatever the size of the set), and a fingerprint is looked for in its segment
 /// only (probing wraps around inside it, strictly bounded by segment length): threads that insert
 /// fingerprints of disjoint sets of segments do not meet (`put_owned` / `insert_owned`, the parallel
 /// search's merge).
 pub struct FpSet {
-    keys: Box<[AtomicU64]>, // 0 = empty
+    keys: Box<[Key128]>, // lo == 0 means empty
     /// The id of each fingerprint's state. An id of 0 is what an untouched slot holds and is never
     /// written, so a search that needs no ids (`Checker::lean` gives 0 for every state) leaves the
     /// pages of this array untouched: they take no memory.
     ids: Box<[AtomicU32]>,
+    /// Out-of-band storage for any fingerprint with `fp.lo == 0` (eliminates sentinel aliasing).
+    has_zero_lo: AtomicBool,
+    zero_lo: std::sync::RwLock<Vec<(u64, u32)>>,
     size: AtomicUsize,
-    /// Per-segment occupancy when `segmented()` is true (empty when unsegmented so dummy placeholders
-    /// allocate nothing extra).
+    /// Per-segment occupancy of `keys` when `segmented()` is true (empty when unsegmented so dummy
+    /// placeholders allocate nothing extra).
     seg_sizes: Box<[SegCount]>,
     mask: usize,
     /// slots per segment - 1, and per segment (a set of one segment: `mask` and 0)
@@ -145,12 +165,12 @@ pub struct FpSet {
 /// The segments of a set of at least `SEGMENTED` slots (a smaller one has one segment).
 pub const SEGMENTS: usize = 64;
 const SEGMENTED: usize = SEGMENTS << 10;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering as AtOrd};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtOrd};
 // (zeroed memory from the allocator, as `vec![0; n]` gets it: the pages are touched only when used)
-pub(crate) fn zeroed_u64(n: usize) -> Box<[AtomicU64]> {
-    let b = vec![0u64; n].into_boxed_slice();
-    // SAFETY: AtomicU64 has the same size and bit validity as u64, and the same alignment (asserted below)
-    unsafe { Box::from_raw(Box::into_raw(b) as *mut [AtomicU64]) }
+fn zeroed_keys(n: usize) -> Box<[Key128]> {
+    let b = vec![RawKey128(0, 0); n].into_boxed_slice();
+    // SAFETY: Key128 and RawKey128 have identical repr(C, align(16)) size and alignment (asserted below).
+    unsafe { Box::from_raw(Box::into_raw(b) as *mut [Key128]) }
 }
 fn zeroed_u32(n: usize) -> Box<[AtomicU32]> {
     let b = vec![0u32; n].into_boxed_slice();
@@ -160,6 +180,8 @@ fn zeroed_u32(n: usize) -> Box<[AtomicU32]> {
 // (an atomic can be more aligned than its integer, as AtomicU64 is on 32-bit x86; not on any target here)
 const _: () = assert!(std::mem::align_of::<AtomicU64>() == std::mem::align_of::<u64>());
 const _: () = assert!(std::mem::align_of::<AtomicU32>() == std::mem::align_of::<u32>());
+const _: () = assert!(std::mem::size_of::<Key128>() == std::mem::size_of::<RawKey128>());
+const _: () = assert!(std::mem::align_of::<Key128>() == std::mem::align_of::<RawKey128>());
 impl FpSet {
     pub fn new() -> FpSet {
         FpSet::with_capacity(1 << 16)
@@ -172,7 +194,17 @@ impl FpSet {
         } else {
             Box::new([])
         };
-        FpSet { keys: zeroed_u64(cap), ids: zeroed_u32(cap), size: AtomicUsize::new(0), seg_sizes, mask: cap - 1, seg_mask, seg_len }
+        FpSet {
+            keys: zeroed_keys(cap),
+            ids: zeroed_u32(cap),
+            has_zero_lo: AtomicBool::new(false),
+            zero_lo: std::sync::RwLock::new(Vec::new()),
+            size: AtomicUsize::new(0),
+            seg_sizes,
+            mask: cap - 1,
+            seg_mask,
+            seg_len,
+        }
     }
     fn segs_for(cap: usize) -> (usize, usize) {
         if cap >= SEGMENTED { (cap / SEGMENTS - 1, cap / SEGMENTS) } else { (cap - 1, 0) }
@@ -212,14 +244,14 @@ impl FpSet {
     fn seg_needs_grow(&self, seg: usize) -> bool {
         self.segmented() && self.seg_sizes[seg].0.load(AtOrd::Relaxed) * 4 >= self.seg_len * 3
     }
-    /// The slot where the search for a key starts.
+    /// The slot where the search for a non-zero `lo` key starts.
     #[inline(always)]
-    fn home(&self, key: u64) -> usize {
-        (Self::segment_of(key) * self.seg_len) | (key as usize & self.seg_mask)
+    fn home(&self, lo: u64) -> usize {
+        (Self::segment_of(lo) * self.seg_len) | (lo as usize & self.seg_mask)
     }
     #[inline(always)]
-    fn segment_of(key: u64) -> usize {
-        (key >> (64 - SEGMENTS.trailing_zeros())) as usize
+    fn segment_of(lo: u64) -> usize {
+        (lo >> (64 - SEGMENTS.trailing_zeros())) as usize
     }
     /// The slot after `i` in its segment.
     #[inline(always)]
@@ -228,15 +260,17 @@ impl FpSet {
     }
     /// The segment of `fp` (below `SEGMENTS`) when the set is `segmented`.
     #[inline]
-    pub fn segment(fp: u64) -> usize {
-        Self::segment_of(Self::key(fp))
+    pub fn segment(fp: Fp128) -> usize {
+        Self::segment_of(fp.lo)
     }
     /// `put` by one of several threads that insert at once, each into segments no other touches, while
     /// nobody reads; `Err(SegmentFull)` when the set or target segment would have to grow first (see `room`).
     #[inline]
-    pub fn put_owned(&self, fp: u64, id: u32) -> Result<Option<u32>, SegmentFull> {
-        let key = Self::key(fp);
-        let seg = Self::segment_of(key);
+    pub fn put_owned(&self, fp: Fp128, id: u32) -> Result<Option<u32>, SegmentFull> {
+        if fp.lo == 0 {
+            return Ok(self.put_zero_lo_shared(fp.hi, id, true));
+        }
+        let seg = Self::segment_of(fp.lo);
         if self.size.load(AtOrd::Relaxed) * 2 >= self.keys.len() || self.seg_needs_grow(seg) {
             return match self.get(fp) {
                 Some(x) => Ok(Some(x)),
@@ -251,21 +285,52 @@ impl FpSet {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    #[inline]
-    fn key(fp: u64) -> u64 {
-        if fp == 0 { 0x9E37_79B9_7F4A_7C15 } else { fp }
+    #[cold]
+    fn get_zero_lo(&self, hi: u64) -> Option<u32> {
+        if !self.has_zero_lo.load(AtOrd::Acquire) {
+            return None;
+        }
+        let z = self.zero_lo.read().unwrap_or_else(|e| e.into_inner());
+        z.iter().find(|&&(h, _)| h == hi).map(|&(_, id)| id)
+    }
+    #[cold]
+    fn put_zero_lo_mut(&mut self, hi: u64, id: u32) -> Option<u32> {
+        let z = self.zero_lo.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, existing)) = z.iter().find(|&&(h, _)| h == hi) {
+            return Some(existing);
+        }
+        z.push((hi, id));
+        *self.has_zero_lo.get_mut() = true;
+        *self.size.get_mut() += 1;
+        None
+    }
+    #[cold]
+    fn put_zero_lo_shared(&self, hi: u64, id: u32, bump_size: bool) -> Option<u32> {
+        let mut z = self.zero_lo.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, existing)) = z.iter().find(|&&(h, _)| h == hi) {
+            return Some(existing);
+        }
+        z.push((hi, id));
+        drop(z);
+        self.has_zero_lo.store(true, AtOrd::Release);
+        if bump_size {
+            self.size.fetch_add(1, AtOrd::Relaxed);
+        }
+        None
     }
     /// The id stored for `fp`, without inserting.
     #[inline]
-    pub fn get(&self, fp: u64) -> Option<u32> {
-        let fp = Self::key(fp);
-        let mut i = self.home(fp);
+    pub fn get(&self, fp: Fp128) -> Option<u32> {
+        if fp.lo == 0 {
+            return self.get_zero_lo(fp.hi);
+        }
+        let mut i = self.home(fp.lo);
         for _ in 0..self.probe_limit() {
-            let k = self.keys[i].load(AtOrd::Acquire);
-            if k == 0 {
+            let k_lo = self.keys[i].lo.load(AtOrd::Acquire);
+            if k_lo == 0 {
                 return None;
             }
-            if k == fp {
+            if k_lo == fp.lo && self.keys[i].hi.load(AtOrd::Relaxed) == fp.hi {
                 return Some(self.ids[i].load(AtOrd::Relaxed));
             }
             i = self.next(i);
@@ -274,28 +339,31 @@ impl FpSet {
     }
     /// Returns the existing id, or None after inserting `id`.
     #[inline]
-    pub fn put(&mut self, fp: u64, id: u32) -> Option<u32> {
-        let key = Self::key(fp);
-        let seg = Self::segment_of(key);
+    pub fn put(&mut self, fp: Fp128, id: u32) -> Option<u32> {
+        if fp.lo == 0 {
+            return self.put_zero_lo_mut(fp.hi, id);
+        }
+        let seg = Self::segment_of(fp.lo);
         loop {
             if *self.size.get_mut() * 2 >= self.keys.len() || self.seg_needs_grow_mut(seg) {
                 self.grow();
             }
-            let mut i = self.home(key);
+            let mut i = self.home(fp.lo);
             for _ in 0..self.probe_limit() {
-                let k = *self.keys[i].get_mut();
-                if k == 0 {
+                let k_lo = *self.keys[i].lo.get_mut();
+                if k_lo == 0 {
                     if id != 0 {
                         *self.ids[i].get_mut() = id;
                     }
-                    *self.keys[i].get_mut() = key;
+                    *self.keys[i].hi.get_mut() = fp.hi;
+                    *self.keys[i].lo.get_mut() = fp.lo;
                     *self.size.get_mut() += 1;
                     if self.segmented() {
                         *self.seg_sizes[seg].0.get_mut() += 1;
                     }
                     return None;
                 }
-                if k == key {
+                if k_lo == fp.lo && *self.keys[i].hi.get_mut() == fp.hi {
                     return Some(*self.ids[i].get_mut());
                 }
                 i = self.next(i);
@@ -306,9 +374,11 @@ impl FpSet {
     }
     /// `put` while other threads may be reading; `Err(SegmentFull)` when the set or target segment would have to grow first.
     #[inline]
-    pub fn put_shared(&self, fp: u64, id: u32) -> Result<Option<u32>, SegmentFull> {
-        let key = Self::key(fp);
-        let seg = Self::segment_of(key);
+    pub fn put_shared(&self, fp: Fp128, id: u32) -> Result<Option<u32>, SegmentFull> {
+        if fp.lo == 0 {
+            return Ok(self.put_zero_lo_shared(fp.hi, id, true));
+        }
+        let seg = Self::segment_of(fp.lo);
         if self.size.load(AtOrd::Relaxed) * 2 >= self.keys.len() || self.seg_needs_grow(seg) {
             return match self.get(fp) {
                 Some(x) => Ok(Some(x)),
@@ -322,21 +392,24 @@ impl FpSet {
     /// once, each into segments no other touches, while nobody reads; the global size is theirs to
     /// update (`add_len`).
     #[inline]
-    pub fn insert_owned(&self, fp: u64) -> Result<bool, SegmentFull> {
-        let key = Self::key(fp);
-        let seg = Self::segment_of(key);
-        let mut i = self.home(key);
+    pub fn insert_owned(&self, fp: Fp128) -> Result<bool, SegmentFull> {
+        if fp.lo == 0 {
+            return Ok(self.put_zero_lo_shared(fp.hi, 0, false).is_none());
+        }
+        let seg = Self::segment_of(fp.lo);
+        let mut i = self.home(fp.lo);
         for _ in 0..self.probe_limit() {
-            let k = self.keys[i].load(AtOrd::Relaxed);
-            if k == 0 {
-                self.keys[i].store(key, AtOrd::Relaxed);
+            let k_lo = self.keys[i].lo.load(AtOrd::Relaxed);
+            if k_lo == 0 {
+                self.keys[i].hi.store(fp.hi, AtOrd::Relaxed);
+                self.keys[i].lo.store(fp.lo, AtOrd::Relaxed);
                 if self.segmented() {
                     let prev = self.seg_sizes[seg].0.load(AtOrd::Relaxed);
                     self.seg_sizes[seg].0.store(prev + 1, AtOrd::Relaxed);
                 }
                 return Ok(true);
             }
-            if k == key {
+            if k_lo == fp.lo && self.keys[i].hi.load(AtOrd::Relaxed) == fp.hi {
                 return Ok(false);
             }
             i = self.next(i);
@@ -347,26 +420,27 @@ impl FpSet {
     pub fn add_len(&self, n: usize) {
         self.size.fetch_add(n, AtOrd::Relaxed);
     }
-    /// (only one thread inserts at a time into a segment)
+    /// (only one thread inserts at a time into a segment; `fp.lo != 0`)
     #[inline]
-    fn insert(&self, fp: u64, id: u32) -> Result<Option<u32>, SegmentFull> {
-        let key = Self::key(fp);
-        let seg = Self::segment_of(key);
-        let mut i = self.home(key);
+    fn insert(&self, fp: Fp128, id: u32) -> Result<Option<u32>, SegmentFull> {
+        debug_assert!(fp.lo != 0);
+        let seg = Self::segment_of(fp.lo);
+        let mut i = self.home(fp.lo);
         for _ in 0..self.probe_limit() {
-            let k = self.keys[i].load(AtOrd::Relaxed);
-            if k == 0 {
+            let k_lo = self.keys[i].lo.load(AtOrd::Relaxed);
+            if k_lo == 0 {
+                self.keys[i].hi.store(fp.hi, AtOrd::Relaxed);
                 if id != 0 {
                     self.ids[i].store(id, AtOrd::Relaxed);
                 }
-                self.keys[i].store(key, AtOrd::Release);
+                self.keys[i].lo.store(fp.lo, AtOrd::Release);
                 self.size.fetch_add(1, AtOrd::Relaxed);
                 if self.segmented() {
                     self.seg_sizes[seg].0.fetch_add(1, AtOrd::Relaxed);
                 }
                 return Ok(None);
             }
-            if k == key {
+            if k_lo == fp.lo && self.keys[i].hi.load(AtOrd::Relaxed) == fp.hi {
                 return Ok(Some(self.ids[i].load(AtOrd::Relaxed)));
             }
             i = self.next(i);
@@ -375,15 +449,20 @@ impl FpSet {
     }
     /// Whether `fp` is in the set. (`&mut`: nobody else reads it, so the loads need no ordering.)
     #[inline]
-    pub fn contains(&mut self, fp: u64) -> bool {
-        let fp = Self::key(fp);
-        let mut i = self.home(fp);
-        for _ in 0..self.probe_limit() {
-            let k = *self.keys[i].get_mut();
-            if k == 0 {
+    pub fn contains(&mut self, fp: Fp128) -> bool {
+        if fp.lo == 0 {
+            if !*self.has_zero_lo.get_mut() {
                 return false;
             }
-            if k == fp {
+            return self.zero_lo.get_mut().unwrap_or_else(|e| e.into_inner()).iter().any(|&(h, _)| h == fp.hi);
+        }
+        let mut i = self.home(fp.lo);
+        for _ in 0..self.probe_limit() {
+            let k_lo = *self.keys[i].lo.get_mut();
+            if k_lo == 0 {
+                return false;
+            }
+            if k_lo == fp.lo && *self.keys[i].hi.get_mut() == fp.hi {
                 return true;
             }
             i = self.next(i);
@@ -391,17 +470,19 @@ impl FpSet {
         false
     }
     /// Whether `fp` is in the set, while one thread may be inserting: a key being inserted may not be
-    /// seen yet (no id is read, so no ordering is needed).
+    /// seen yet, and acquire ordering guarantees a seen `lo` observes its matching `hi`.
     #[inline]
-    pub fn has(&self, fp: u64) -> bool {
-        let fp = Self::key(fp);
-        let mut i = self.home(fp);
+    pub fn has(&self, fp: Fp128) -> bool {
+        if fp.lo == 0 {
+            return self.get_zero_lo(fp.hi).is_some();
+        }
+        let mut i = self.home(fp.lo);
         for _ in 0..self.probe_limit() {
-            let k = self.keys[i].load(AtOrd::Relaxed);
-            if k == 0 {
+            let k_lo = self.keys[i].lo.load(AtOrd::Acquire);
+            if k_lo == 0 {
                 return false;
             }
-            if k == fp {
+            if k_lo == fp.lo && self.keys[i].hi.load(AtOrd::Relaxed) == fp.hi {
                 return true;
             }
             i = self.next(i);
@@ -410,9 +491,12 @@ impl FpSet {
     }
     /// Starts loading the slot where `fp` would be (a lookup of it soon after then waits less).
     #[inline]
-    pub fn prefetch(&self, fp: u64) {
-        let i = self.home(Self::key(fp));
-        let p = self.keys[i].as_ptr() as *const u8;
+    pub fn prefetch(&self, fp: Fp128) {
+        if fp.lo == 0 {
+            return;
+        }
+        let i = self.home(fp.lo);
+        let p = self.keys[i].lo.as_ptr() as *const u8;
         #[cfg(target_arch = "aarch64")]
         // SAFETY: a prefetch only hints the cache; the address is inside the table
         unsafe {
@@ -461,6 +545,11 @@ impl FpSet {
         for seg in 0..SEGMENTS {
             *s.seg_sizes[seg].0.get_mut() = self.segment_len(seg);
         }
+        if self.has_zero_lo.load(AtOrd::Acquire) {
+            let z = self.zero_lo.read().unwrap_or_else(|e| e.into_inner()).clone();
+            *s.has_zero_lo.get_mut() = !z.is_empty();
+            *s.zero_lo.get_mut().unwrap() = z;
+        }
         s
     }
     /// Puts the fingerprints of segment `seg` of `old` into this set (larger, segmented: they go to the
@@ -469,19 +558,21 @@ impl FpSet {
     pub(crate) fn refill_segment(&self, old: &FpSet, seg: usize) {
         let limit = self.probe_limit();
         for j in seg * old.seg_len..(seg + 1) * old.seg_len {
-            let k = old.keys[j].load(AtOrd::Relaxed);
-            if k == 0 {
+            let k_lo = old.keys[j].lo.load(AtOrd::Relaxed);
+            if k_lo == 0 {
                 continue;
             }
-            let mut i = self.home(k);
+            let k_hi = old.keys[j].hi.load(AtOrd::Relaxed);
+            let mut i = self.home(k_lo);
             let mut placed = false;
             for _ in 0..limit {
-                if self.keys[i].load(AtOrd::Relaxed) == 0 {
+                if self.keys[i].lo.load(AtOrd::Relaxed) == 0 {
                     let id = old.ids[j].load(AtOrd::Relaxed);
                     if id != 0 {
                         self.ids[i].store(id, AtOrd::Relaxed);
                     }
-                    self.keys[i].store(k, AtOrd::Relaxed);
+                    self.keys[i].hi.store(k_hi, AtOrd::Relaxed);
+                    self.keys[i].lo.store(k_lo, AtOrd::Relaxed);
                     placed = true;
                     break;
                 }
@@ -501,9 +592,9 @@ impl FpSet {
             }
         } else if cap >= SEGMENTED {
             for k in self.keys.iter_mut() {
-                let k = *k.get_mut();
-                if k != 0 {
-                    counts[Self::segment_of(k)] += 1;
+                let k_lo = *k.lo.get_mut();
+                if k_lo != 0 {
+                    counts[Self::segment_of(k_lo)] += 1;
                 }
             }
         }
@@ -513,7 +604,7 @@ impl FpSet {
                 cap = cap.checked_mul(2).expect("FpSet capacity overflow");
             }
         }
-        let ok = std::mem::replace(&mut self.keys, zeroed_u64(cap));
+        let ok = std::mem::replace(&mut self.keys, zeroed_keys(cap));
         let oi = std::mem::replace(&mut self.ids, zeroed_u32(cap));
         self.mask = cap - 1;
         (self.seg_mask, self.seg_len) = Self::segs_for(cap);
@@ -524,15 +615,17 @@ impl FpSet {
         };
         let limit = self.probe_limit();
         for (j, k) in ok.iter().enumerate() {
-            let k = k.load(AtOrd::Relaxed);
-            if k == 0 {
+            let k_lo = k.lo.load(AtOrd::Relaxed);
+            if k_lo == 0 {
                 continue;
             }
-            let mut i = self.home(k);
+            let k_hi = k.hi.load(AtOrd::Relaxed);
+            let mut i = self.home(k_lo);
             let mut placed = false;
             for _ in 0..limit {
-                if *self.keys[i].get_mut() == 0 {
-                    *self.keys[i].get_mut() = k;
+                if *self.keys[i].lo.get_mut() == 0 {
+                    *self.keys[i].hi.get_mut() = k_hi;
+                    *self.keys[i].lo.get_mut() = k_lo;
                     let id = oi[j].load(AtOrd::Relaxed);
                     if id != 0 {
                         *self.ids[i].get_mut() = id;
@@ -547,11 +640,12 @@ impl FpSet {
     }
 }
 
-// ---- state fingerprints ----
-// A state's fingerprint is `fp_finish` of the sum (mod 2^64) of one term per variable; a term mixes the
-// variable's index with the word of its value (`value_word`: content-based, cached inside composite values).
-// Being a sum, the fingerprint of a successor is its parent's with the terms of the changed variables
-// replaced, so unchanged variables cost one pointer comparison each.
+// ---- state fingerprints (128-bit) ----
+// A state's 128-bit fingerprint is `fp_finish128` of the component-wise sum (mod 2^64 x 2^64) of
+// one 128-bit term per variable; a term mixes the variable's index with the 128-bit word of its
+// value (`value_word128`: content-based, cached inside composite values). Being a sum, the
+// fingerprint of a successor is its parent's with the terms of the changed variables replaced, so
+// unchanged variables cost one pointer/id comparison each.
 #[inline]
 fn mix64(mut x: u64) -> u64 {
     x ^= x >> 30;
@@ -561,17 +655,39 @@ fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 #[inline]
-pub(crate) fn var_term(i: usize, word: u64) -> u64 {
-    mix64(word ^ (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+fn mix64_2(mut x: u64) -> u64 {
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x3C79_AC49_2BA7_B653);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0x1C69_B3F7_4AC4_AE35);
+    x ^ (x >> 27)
 }
 #[inline]
-pub(crate) fn fp_finish(sum: u64) -> u64 {
-    mix64(sum ^ 0x243F_6A88_85A3_08D3)
+pub fn var_term128(i: usize, word: Word128) -> Word128 {
+    let idx0 = (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let idx1 = (i as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95);
+    let a = mix64(word.lo ^ idx0);
+    let b = mix64_2(word.hi ^ idx1);
+    Word128 {
+        lo: mix64(a ^ b.rotate_left(27) ^ idx1),
+        hi: mix64_2(b ^ a.rotate_right(19) ^ idx0),
+    }
 }
-fn fp_sum(vals: &[Value]) -> R<u64> {
-    let mut sum = 0u64;
+#[inline]
+pub fn fp_finish128(sum: Word128) -> Fp128 {
+    let a = mix64(sum.lo ^ 0x243F_6A88_85A3_08D3);
+    let b = mix64_2(sum.hi ^ 0x1319_8A2E_0370_7344);
+    let m0 = (a as u128).wrapping_mul((b | 1) as u128);
+    let m1 = (b as u128).wrapping_mul((a | 1) as u128);
+    Fp128 {
+        lo: mix64((m0 as u64) ^ ((m0 >> 64) as u64) ^ b.rotate_left(17)),
+        hi: mix64_2((m1 as u64) ^ ((m1 >> 64) as u64) ^ a.rotate_right(23)),
+    }
+}
+fn fp_sum128(vals: &[Value]) -> R<Word128> {
+    let mut sum = Word128::ZERO;
     for (i, v) in vals.iter().enumerate() {
-        sum = sum.wrapping_add(var_term(i, value_word(v)?));
+        sum = sum.wrapping_add(var_term128(i, value_word128(v)?));
     }
     Ok(sum)
 }
@@ -596,13 +712,13 @@ fn canon_state(s: &StateRef, nv: usize) -> StateRef {
     StateData::new(s.snapshot(nv).into_iter().map(crate::hashcons::canon_or_keep).collect())
 }
 
-/// The fingerprint terms of the variables of a state whose successors are being fingerprinted.
+/// The 128-bit fingerprint terms of the variables of a state whose successors are being fingerprinted.
 #[derive(Default)]
 pub(crate) struct ParentTerms {
-    term: Vec<u64>,
-    /// the words the terms were made from
-    word: Vec<u64>,
-    sum: u64,
+    term: Vec<Word128>,
+    /// the 128-bit words the terms were made from
+    word: Vec<Word128>,
+    sum: Word128,
 }
 impl ParentTerms {
     /// What a successor's fingerprint is computed from at a step-cache hit (`compile::cached_rows`).
@@ -733,18 +849,22 @@ impl IdStore {
             }
         }
     }
-    /// The fingerprint terms of the state whose row is `row` (as `Checker::parent_terms` gets them from
+    /// The 128-bit fingerprint terms of the state whose row is `row` (as `Checker::parent_terms` gets them from
     /// its values).
     fn parent_terms(&self, row: &[crate::hashcons::Id], nv: usize, pt: &mut ParentTerms) -> R<()> {
         use crate::hashcons::NOT_INTERNED;
-        pt.term.resize(nv, 0);
-        pt.word.resize(nv, 0);
-        pt.sum = 0;
+        pt.term.resize(nv, Word128::ZERO);
+        pt.word.resize(nv, Word128::ZERO);
+        pt.sum = Word128::ZERO;
         let ids = crate::hashcons::Local::get();
         for (k, &x) in row[..nv].iter().enumerate() {
-            let w = if x >= NOT_INTERNED { value_word(&self.opaque[(x - NOT_INTERNED) as usize])? } else { ids.word(x) };
+            let w = if x >= NOT_INTERNED {
+                value_word128(&self.opaque[(x - NOT_INTERNED) as usize])?
+            } else {
+                crate::stepcache::word128_of_id(ids, x)
+            };
             pt.word[k] = w;
-            pt.term[k] = var_term(k, w);
+            pt.term[k] = var_term128(k, w);
             pt.sum = pt.sum.wrapping_add(pt.term[k]);
         }
         Ok(())
@@ -876,9 +996,9 @@ pub struct Checker<'a> {
     /// state again only to print a counterexample, and `rebuild_trace` gets it back by taking the steps
     /// of the trace again. `state_at` gives the placeholder `empty` for a state that was released.
     pub(crate) lean: bool,
-    /// `lean`: the fingerprint of every state, by which `rebuild_trace` knows a state again. (The
+    /// `lean`: the 128-bit fingerprint of every state, by which `rebuild_trace` knows a state again. (The
     /// fingerprint set then holds no ids: see `FpSet`.)
-    pub(crate) fp_of: Vec<u64>,
+    pub(crate) fp_of: Vec<Fp128>,
 }
 
 pub const NO_PARENT: u32 = u32::MAX;
@@ -895,6 +1015,7 @@ impl<'a> Checker<'a> {
         let ext = opts.store.take().map(|p| Box::new(crate::store::Stored::new(p, model.vars.len())));
         let opts_record = opts.record_graph;
         crate::hashcons::reset();
+        crate::stepcache::reset_word128_cache();
         ev.stats.active.set(true);
         ev.stats.check_deadlock.set(opts.check_deadlock);
         {
@@ -1134,9 +1255,13 @@ impl<'a> Checker<'a> {
         })
     }
 
-    pub fn fingerprint(&self, s: &StateRef) -> R<u64> {
-        let sum = if self.model.symmetry.is_none() && self.model.view.is_none() { s.with(|vals| fp_sum(&vals[..self.nvars]))? } else { fp_sum(&self.fingerprint_input(s)?)? };
-        Ok(fp_finish(sum))
+    pub fn fingerprint(&self, s: &StateRef) -> R<Fp128> {
+        let sum = if self.model.symmetry.is_none() && self.model.view.is_none() {
+            s.with(|vals| fp_sum128(&vals[..self.nvars]))?
+        } else {
+            fp_sum128(&self.fingerprint_input(s)?)?
+        };
+        Ok(fp_finish128(sum))
     }
 
     /// Successors can be kept as rows and looked up before a state is built for them (see `flat`).
@@ -1175,13 +1300,13 @@ impl<'a> Checker<'a> {
     /// of its values are cached.)
     pub(crate) fn parent_terms(&self, s: &StateRef, pt: &mut ParentTerms) -> R<()> {
         let nv = self.nvars;
-        pt.term.resize(nv, 0);
-        pt.word.resize(nv, 0);
-        pt.sum = 0;
+        pt.term.resize(nv, Word128::ZERO);
+        pt.word.resize(nv, Word128::ZERO);
+        pt.sum = Word128::ZERO;
         s.with(|pv| {
             for k in 0..nv {
-                pt.word[k] = value_word(&pv[k])?;
-                pt.term[k] = var_term(k, pt.word[k]);
+                pt.word[k] = value_word128(&pv[k])?;
+                pt.term[k] = var_term128(k, pt.word[k]);
                 pt.sum = pt.sum.wrapping_add(pt.term[k]);
             }
             Ok(())
@@ -1191,14 +1316,14 @@ impl<'a> Checker<'a> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn id_terms(&self, cur: &[crate::hashcons::Id], pt: &mut ParentTerms) -> R<()> {
         let nv = self.nvars;
-        pt.term.resize(nv, 0);
-        pt.word.resize(nv, 0);
-        pt.sum = 0;
+        pt.term.resize(nv, Word128::ZERO);
+        pt.word.resize(nv, Word128::ZERO);
+        pt.sum = Word128::ZERO;
         let ids = crate::hashcons::Local::get();
         for k in 0..nv {
             debug_assert!(cur[k] < crate::hashcons::NOT_INTERNED);
-            pt.word[k] = ids.word(cur[k]);
-            pt.term[k] = var_term(k, pt.word[k]);
+            pt.word[k] = crate::stepcache::word128_of_id(ids, cur[k]);
+            pt.term[k] = var_term128(k, pt.word[k]);
             pt.sum = pt.sum.wrapping_add(pt.term[k]);
         }
         Ok(())
@@ -1208,10 +1333,10 @@ impl<'a> Checker<'a> {
     pub(crate) fn build_recipe(&self, r: &crate::stepcache::Recipe, cur: &[crate::hashcons::Id], row: &mut Vec<crate::hashcons::Id>) -> bool {
         self.plans().is_some_and(|p| p.build_recipe(self.ev, r, cur, self.nvars, row))
     }
-    /// The fingerprint of a successor of `s` given as a row of variables (no VIEW, no SYMMETRY),
+    /// The 128-bit fingerprint of a successor of `s` given as a row of variables (no VIEW, no SYMMETRY),
     /// along with a bitmask of which variables (`0..128`) differed from `s` (or `u128::MAX` if `nvars > 128`).
     #[inline]
-    pub(crate) fn row_fingerprint_mask(&self, s: &StateRef, pt: &ParentTerms, row: &[Value]) -> R<(u64, u128)> {
+    pub(crate) fn row_fingerprint_mask(&self, s: &StateRef, pt: &ParentTerms, row: &[Value]) -> R<(Fp128, u128)> {
         s.with(|pv| {
             let mut sum = pt.sum;
             let track = self.nvars <= 128;
@@ -1221,10 +1346,10 @@ impl<'a> Checker<'a> {
                     if track {
                         mask |= 1u128 << k;
                     }
-                    sum = sum.wrapping_sub(pt.term[k]).wrapping_add(var_term(k, value_word(&row[k])?));
+                    sum = sum.wrapping_sub(pt.term[k]).wrapping_add(var_term128(k, value_word128(&row[k])?));
                 }
             }
-            Ok((fp_finish(sum), mask))
+            Ok((fp_finish128(sum), mask))
         })
     }
 
@@ -1257,18 +1382,18 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// The fingerprints of the successor rows of `s` (whose ids are `cur`), as `row_fingerprint` computes
+    /// The 128-bit fingerprints of the successor rows of `s` (whose ids are `cur`), as `row_fingerprint` computes
     /// them from values: a changed variable is one whose id differs. None where a value has no word (the
     /// error is reported when the successor is fingerprinted from its values).
-    pub(crate) fn id_fingerprints(&self, s: &StateRef, cur: &[crate::hashcons::Id], pt: &ParentTerms, rows: &crate::stepcache::Rows, out: &mut Vec<Option<u64>>) {
+    pub(crate) fn id_fingerprints(&self, s: &StateRef, cur: &[crate::hashcons::Id], pt: &ParentTerms, rows: &crate::stepcache::Rows, out: &mut Vec<Option<Fp128>>) {
         use crate::hashcons::NOT_INTERNED;
         let nv = self.nvars;
         out.clear();
         crate::hashcons::with_ids(|ids| {
             s.with(|pv| {
                 for ri in 0..rows.len() {
-                    if rows.meta.found[ri].fp != 0 {
-                        out.push(Some(rows.meta.found[ri].fp));
+                    if let Some(fp) = rows.meta.found[ri].fp {
+                        out.push(Some(fp));
                         continue;
                     }
                     let row = rows.row(ri, nv).expect("a successor without a fingerprint has a row");
@@ -1280,13 +1405,13 @@ impl<'a> Checker<'a> {
                             continue;
                         }
                         let w = if x < NOT_INTERNED {
-                            ids.word(x)
+                            crate::stepcache::word128_of_id_with(ids, x)
                         } else {
                             let v = &rows.opaque[(x - NOT_INTERNED) as usize];
                             if same_value(v, &pv[k]) {
                                 continue;
                             }
-                            match value_word(v) {
+                            match value_word128(v) {
                                 Ok(w) => w,
                                 Err(_) => {
                                     ok = false;
@@ -1294,9 +1419,9 @@ impl<'a> Checker<'a> {
                                 }
                             }
                         };
-                        sum = sum.wrapping_sub(pt.term[k]).wrapping_add(var_term(k, w));
+                        sum = sum.wrapping_sub(pt.term[k]).wrapping_add(var_term128(k, w));
                     }
-                    out.push(if ok { Some(fp_finish(sum)) } else { None });
+                    out.push(if ok { Some(fp_finish128(sum)) } else { None });
                 }
             })
         });
@@ -1361,9 +1486,9 @@ impl<'a> Checker<'a> {
         self.outdeg[d as usize] += 1;
     }
     /// The state just appended is of level `lvl` (only the first state of a level is noted) and has
-    /// fingerprint `fp`.
+    /// 128-bit fingerprint `fp`.
     #[inline]
-    pub(crate) fn note_state(&mut self, lvl: u32, fp: u64) {
+    pub(crate) fn note_state(&mut self, lvl: u32, fp: Fp128) {
         debug_assert!(lvl as usize <= self.level_first.len() + 1);
         if lvl as usize > self.level_first.len() {
             self.level_first.push(self.states.len() as u32 - 1);
@@ -1460,29 +1585,8 @@ impl<'a> Checker<'a> {
         let mut first_fail: Option<CheckResult> = None;
         for a in &self.model.root.assumes {
             let at = loc_str(&a.e.loc, &a.module.to_string());
-            // F-52: SANY requires every ASSUME / ASSUMPTION / AXIOM to have constant level (0),
-            // regardless of runtime short-circuiting or AXIOM runtime skipping.
-            let lvl = crate::modules::level_of(a.e);
-            if lvl > 0 {
-                let kind = if a.axiom { "axiom" } else { "assumption" };
-                let msg = format!(
-                    "Level error: {} {} must be level 0 (Constant), but has level {}.",
-                    kind, at, lvl
-                );
-                if debug_level >= 1 {
-                    eprintln!("{} {}: {}", if a.axiom { "AXIOM" } else { "ASSUME" }, at, msg);
-                }
-                let mut r = self.error(msg, None);
-                r.code = Some(2105);
-                r.print_summary = false;
-                if first_fail.is_none() {
-                    first_fail = Some(r);
-                }
-                if debug_level == 0 {
-                    return first_fail;
-                }
-                continue;
-            }
+            // Constant-level (Level 0) enforcement for every ASSUME / ASSUMPTION / AXIOM is
+            // performed compositionally by SANY Pass 3 in `modules::check_module_levels`.
             if a.axiom {
                 continue; // TLC does not evaluate constant-level AXIOMs (SpecProcessor.assumptionIsAxiom)
             }
@@ -2095,7 +2199,7 @@ impl<'a> Checker<'a> {
         // the row of a successor noted as a recipe (`compile::cached_rows`), when it is a new state
         let mut recipe_row: Vec<crate::hashcons::Id> = vec![];
         let mut idbuf = StateData::blank(nv);
-        let mut row_fps: Vec<Option<u64>> = vec![];
+        let mut row_fps: Vec<Option<Fp128>> = vec![];
         let record = self.opts.record_graph;
         let ev = self.ev;
         self.last_progress = ev.host.borrow().now_ms();
@@ -2223,7 +2327,7 @@ impl<'a> Checker<'a> {
                 let i = next;
                 next += 1;
                 let ai = succ_act[i] as usize;
-                let mut known_fp: Option<u64> = None;
+                let mut known_fp: Option<Fp128> = None;
                 let mut known_mask: Option<u128> = None;
                 let t = if idmode {
                     if row_fps[i].is_some_and(|fp| self.fps.contains(fp)) {

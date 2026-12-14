@@ -1109,19 +1109,33 @@ impl Evaluator {
         }
     }
 
+    #[inline]
+    fn call_def_builtin(&self, def: &'static Def, bi: &'static Builtin, args: &[Value]) -> R<Value> {
+        if args.len() == 1
+            && name_str(def.name).as_ref() == "IsFiniteSet"
+            && name_str(def.module).as_ref() == "FiniteSets"
+        {
+            return match &args[0] {
+                Value::Set(s) => Ok(Value::Bool(s.is_finite_checked()?)),
+                other => eval_err(format!("The first argument of IsFiniteSet should be a set, but instead it is:\n{}", fmt(other))),
+            };
+        }
+        self.call_builtin(bi, args)
+    }
+
     pub fn apply_op(&self, op: &Value, args: &[Value]) -> R<Value> {
         match op {
             Value::DefRef(dr) => {
                 let d = dr.def.resolved();
                 if let Some(bi) = d.builtin.get() {
                     if bi.lazy {
-                        return self.call_builtin(bi, args);
+                        return self.call_def_builtin(d, bi, args);
                     }
                     let mut a = Vec::with_capacity(args.len());
                     for x in args {
                         a.push(self.unthunk(x)?);
                     }
-                    return self.call_builtin(bi, &a);
+                    return self.call_def_builtin(d, bi, &a);
                 }
             }
             Value::Closure(_) => {}
@@ -1145,13 +1159,13 @@ impl Evaluator {
                 }
                 let bi = d.builtin.get().unwrap();
                 if bi.lazy {
-                    return self.call_builtin(bi, args);
+                    return self.call_def_builtin(d, bi, args);
                 }
                 let mut a = Vec::with_capacity(args.len());
                 for (i, x) in args.iter().enumerate() {
                     a.push(if bi.ops & (1 << i) != 0 { x.clone() } else { self.unthunk(x)? });
                 }
-                self.call_builtin(bi, &a)
+                self.call_def_builtin(d, bi, &a)
             }
         }
     }
@@ -1204,7 +1218,7 @@ impl Evaluator {
                     slots[i] = self.eval(&args[i], ctx)?;
                 }
             }
-            return self.call_builtin(bi, slots);
+            return self.call_def_builtin(def, bi, slots);
         }
         let base = base_of(ctx);
         if def.params.is_empty() && def.inst.is_none() {
@@ -2408,7 +2422,7 @@ impl Evaluator {
                 match Rc::get_mut(&mut t) {
                     Some(v) => {
                         v.e[k] = nv;
-                        v.h.set(0);
+                        v.clear_hash();
                         v.canon.set(0);
                         Ok(Value::Tuple(t))
                     }
@@ -2432,7 +2446,7 @@ impl Evaluator {
                 match Rc::get_mut(&mut r) {
                     Some(v) => {
                         v.vals[k] = nv;
-                        v.h.set(0);
+                        v.clear_hash();
                         v.canon.set(0);
                         Ok(Value::Record(r))
                     }
@@ -2452,7 +2466,7 @@ impl Evaluator {
                 match Rc::get_mut(&mut fc) {
                     Some(v) => {
                         v.vals[k] = nv;
-                        v.h.set(0);
+                        v.clear_hash();
                         v.canon.set(0);
                         Ok(Value::Fcn(fc))
                     }

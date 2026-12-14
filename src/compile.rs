@@ -60,10 +60,10 @@ pub struct Cx<'a> {
 pub struct FpCtx<'a> {
     pub seen: &'a crate::checker::FpSet,
     pub ids: crate::hashcons::Local,
-    /// the parent's word and term per variable, and the sum of the terms
-    pub words: &'a [u64],
-    pub terms: &'a [u64],
-    pub sum: u64,
+    /// the parent's 128-bit word and term per variable, and the sum of the terms
+    pub words: &'a [Word128],
+    pub terms: &'a [Word128],
+    pub sum: Word128,
     /// EVERYSTATE_VERIFY_DELTAS (see `verify_delta`)
     pub verify: bool,
 }
@@ -2923,6 +2923,13 @@ impl Comp {
                 cx.ev.call_builtin(bi, &[x, y])
             });
         }
+        if args.len() == 1 && opname.as_ref() == "IsFiniteSet" && name_str(d.module).as_ref() == "FiniteSets" {
+            let a = ces.into_iter().next().unwrap();
+            return Box::new(move |cx| match a(cx)? {
+                Value::Set(s) => Ok(Value::Bool(s.is_finite_checked()?)),
+                other => eval_err(format!("The first argument of IsFiniteSet should be a set, but instead it is:\n{}", fmt(&other))),
+            });
+        }
         match ces.len() {
             1 => {
                 let a = ces.into_iter().next().unwrap();
@@ -4085,19 +4092,19 @@ fn cached_rows(t: &Table, cx: &Cx, unit: u32, bids: &[crate::hashcons::Id], n: N
             continue;
         };
         let Some(fx) = cx.fpx else {
-            m.added(0);
+            m.added(None);
             continue;
         };
-        // the parent's fingerprint with the terms of the changed variables replaced
+        // the parent's 128-bit fingerprint with the terms of the changed variables replaced
         let mut sum = fx.sum;
         for (var, _) in s.iter() {
             let i = *var as usize;
             let x = ids[base + i];
             if x != cur[i] {
-                sum = sum.wrapping_sub(fx.terms[i]).wrapping_add(crate::checker::var_term(i, fx.ids.word(x)));
+                sum = sum.wrapping_sub(fx.terms[i]).wrapping_add(crate::checker::var_term128(i, sc_::word128_of_id(fx.ids, x)));
             }
         }
-        m.added(crate::checker::fp_finish(sum));
+        m.added(Some(crate::checker::fp_finish128(sum)));
     }
     Some(leaf.succs.len())
 }
@@ -4113,19 +4120,19 @@ fn build_puts(t: &Table, cx: &Cx, cur: &[crate::hashcons::Id], s: &[(u32, sc_::P
     }
     Some(())
 }
-/// Checks that the successor the changes `s` give has the fingerprint `fp`, and that they apply.
+/// Checks that the successor the changes `s` give has the 128-bit fingerprint `fp`, and that they apply.
 #[cold]
-fn verify_delta(t: &Table, cx: &Cx, fx: &FpCtx, cur: &[crate::hashcons::Id], s: &[(u32, sc_::Put)], n: N, fp: u64) {
+fn verify_delta(t: &Table, cx: &Cx, fx: &FpCtx, cur: &[crate::hashcons::Id], s: &[(u32, sc_::Put)], n: N, fp: crate::checker::Fp128) {
     let nv = cx.nv as usize;
     let mut row = cur[..nv].to_vec();
     build_puts(t, cx, cur, s, n, &mut row).expect("changes whose fingerprint is known apply");
     let mut sum = fx.sum;
     for k in 0..nv {
         if row[k] != cur[k] {
-            sum = sum.wrapping_sub(fx.terms[k]).wrapping_add(crate::checker::var_term(k, crate::value::value_word(&crate::hashcons::value(row[k])).unwrap()));
+            sum = sum.wrapping_sub(fx.terms[k]).wrapping_add(crate::checker::var_term128(k, crate::value::value_word128(&crate::hashcons::value(row[k])).unwrap()));
         }
     }
-    assert_eq!(crate::checker::fp_finish(sum), fp, "the fingerprint of a successor from its changes");
+    assert_eq!(crate::checker::fp_finish128(sum), fp, "the fingerprint of a successor from its changes");
 }
 /// EVERYSTATE_VERIFY_DELTAS=1: every fingerprint computed from changes is checked against the one of the
 /// successor built (for testing).
@@ -4133,10 +4140,10 @@ pub fn verify_deltas() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var_os("EVERYSTATE_VERIFY_DELTAS").is_some())
 }
-/// The fingerprint of the successor of the state with ids `cur` that the changes `s` give, from the
+/// The 128-bit fingerprint of the successor of the state with ids `cur` that the changes `s` give, from the
 /// parent's terms, without building it. None when a change has to be applied to tell.
 #[inline]
-fn delta_fingerprint(t: &Table, fx: &FpCtx, cur: &[crate::hashcons::Id], s: &[(u32, sc_::Put)]) -> Option<u64> {
+fn delta_fingerprint(t: &Table, fx: &FpCtx, cur: &[crate::hashcons::Id], s: &[(u32, sc_::Put)]) -> Option<crate::checker::Fp128> {
     let mut sum = fx.sum;
     for (var, put) in s.iter() {
         let i = *var as usize;
@@ -4147,9 +4154,9 @@ fn delta_fingerprint(t: &Table, fx: &FpCtx, cur: &[crate::hashcons::Id], s: &[(u
             sc_::Put::Delta { iops: Some(ops), id, .. } => t.delta_word(fx.ids, cur[i], *id, ops)?,
             sc_::Put::Delta { iops: None, .. } => return None,
         };
-        sum = sum.wrapping_sub(fx.terms[i]).wrapping_add(crate::checker::var_term(i, w));
+        sum = sum.wrapping_sub(fx.terms[i]).wrapping_add(crate::checker::var_term128(i, w));
     }
-    Some(crate::checker::fp_finish(sum))
+    Some(crate::checker::fp_finish128(sum))
 }
 
 /// Hands on the successors of a hit, given as rows of ids, as values in the next state, one successor at
