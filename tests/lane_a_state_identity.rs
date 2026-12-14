@@ -2,14 +2,17 @@
 //! assumption/axiom checking, zero-state guards, symbolic set semantics, membership type checks,
 //! and bit-packing domain-inference bounds.
 
-use fasttlc::checker::{FpSet, SegmentFull, SEGMENTS};
+use fasttlc::checker::{fp_finish128, var_term128, Fp128, FpSet, SegmentFull, SEGMENTS};
 use fasttlc::cli::run_cli;
 use fasttlc::host::{Host, HostRef};
-use fasttlc::value::{elem_term, entry_term, int_word, set_tag, value_word, SetK, SetV, TupleV, Value};
+use fasttlc::value::{
+    elem_term, elem_term128, entry_term, entry_term128, int_word, int_word128, set_tag128,
+    value_word, value_word128, SetK, SetV, TupleV, Value, Word128,
+};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -39,6 +42,7 @@ impl Drop for EnvGuard {
 struct MemHost {
     files: HashMap<String, Vec<u8>>,
     out: RefCell<String>,
+    err: RefCell<String>,
 }
 
 impl MemHost {
@@ -46,7 +50,7 @@ impl MemHost {
         let mut files = HashMap::new();
         files.insert(format!("/{name}.tla"), tla.as_bytes().to_vec());
         files.insert(format!("/{name}.cfg"), cfg.as_bytes().to_vec());
-        Rc::new(Self { files, out: RefCell::new(String::new()) })
+        Rc::new(Self { files, out: RefCell::new(String::new()), err: RefCell::new(String::new()) })
     }
 }
 
@@ -72,12 +76,15 @@ impl Host for MemHost {
     fn print(&self, s: &str) {
         self.out.borrow_mut().push_str(s);
     }
+    fn eprint(&self, s: &str) {
+        self.err.borrow_mut().push_str(s);
+    }
     fn now_ms(&self) -> f64 {
         0.0
     }
 }
 
-fn run_json(name: &str, tla: &str, cfg: &str, extra_args: &[&str]) -> (i32, String) {
+fn run_json_with_err(name: &str, tla: &str, cfg: &str, extra_args: &[&str]) -> (i32, String, String) {
     let host = MemHost::new(name, tla, cfg);
     let href: HostRef = host.clone();
     let mut argv: Vec<String> = vec!["-json".into()];
@@ -89,6 +96,12 @@ fn run_json(name: &str, tla: &str, cfg: &str, extra_args: &[&str]) -> (i32, Stri
     argv.push(format!("/{name}.tla"));
     let rc = run_cli(&argv, href, &[]);
     let out = host.out.borrow().clone();
+    let err = host.err.borrow().clone();
+    (rc, out, err)
+}
+
+fn run_json(name: &str, tla: &str, cfg: &str, extra_args: &[&str]) -> (i32, String) {
+    let (rc, out, _) = run_json_with_err(name, tla, cfg, extra_args);
     (rc, out)
 }
 
@@ -147,23 +160,49 @@ fn f01_known_collision_pairs_and_canonical_words() {
     assert_ne!(value_word(&a).unwrap(), value_word(&b).unwrap());
     assert_ne!(entry_term(int_word(1), int_word(2)), entry_term(int_word(2), int_word(1)));
 
-    // Interval vs enumerated set must hash identically.
+    // Interval vs enumerated set must hash identically (both 128-bit and 64-bit low half).
     let iv = Value::Set(Rc::new(SetV::new(SetK::Interval(1, 5))));
     let en = SetV::of((1..=5).map(Value::Int).collect());
+    assert_eq!(value_word128(&iv).unwrap(), value_word128(&en).unwrap());
     assert_eq!(value_word(&iv).unwrap(), value_word(&en).unwrap());
 
-    // Additive identity: adding/removing an element matches full set word.
-    let w12 = value_word(&SetV::of(vec![Value::Int(1), Value::Int(2)])).unwrap();
-    let w123 = value_word(&SetV::of(vec![Value::Int(1), Value::Int(2), Value::Int(3)])).unwrap();
+    // 128-bit additive identity: adding/removing an element matches full set word.
+    let w12 = value_word128(&SetV::of(vec![Value::Int(1), Value::Int(2)])).unwrap();
+    let w123 = value_word128(&SetV::of(vec![Value::Int(1), Value::Int(2), Value::Int(3)])).unwrap();
     let delta = w12
-        .wrapping_sub(set_tag(2))
-        .wrapping_add(set_tag(3))
-        .wrapping_add(elem_term(int_word(3)));
+        .wrapping_sub(set_tag128(2))
+        .wrapping_add(set_tag128(3))
+        .wrapping_add(elem_term128(int_word128(3)));
     assert_eq!(delta, w123);
+    assert_ne!(
+        entry_term128(int_word128(1), int_word128(2)),
+        entry_term128(int_word128(2), int_word128(1))
+    );
+
+    // 4-element additive 64-bit collision pair must be distinct in 128-bit words.
+    let c4_a = SetV::of(vec![Value::Int(48303), Value::Int(78738), Value::Int(153413), Value::Int(226702)]);
+    let c4_b = SetV::of(vec![Value::Int(279361), Value::Int(387771), Value::Int(453003), Value::Int(514844)]);
+    assert_ne!(value_word128(&c4_a).unwrap(), value_word128(&c4_b).unwrap());
+
+    // 8-element zero-slot aliasing pair must be distinct in 128-bit words.
+    let c8_a = SetV::of(
+        [1058614, 1129370, 1244496, 1269409, 1341890, 1440686, 1445078, 1564813]
+            .into_iter()
+            .map(Value::Int)
+            .collect(),
+    );
+    let c8_b = SetV::of(
+        [2152755, 2217469, 2246655, 2316192, 2388579, 2470696, 2497904, 2564263]
+            .into_iter()
+            .map(Value::Int)
+            .collect(),
+    );
+    assert_ne!(value_word128(&c8_a).unwrap(), value_word128(&c8_b).unwrap());
 
     // Full 64-bit integer preservation (top bits must not be truncated).
     assert_ne!(int_word(0), int_word(1i64 << 60));
     assert_ne!(int_word(-1), int_word((1i64 << 60) - 1));
+    assert_ne!(int_word128(0), int_word128(1i64 << 60));
 }
 
 #[test]
@@ -178,8 +217,8 @@ fn f01_collision_resistance_small_ints_sets_and_tuples() {
     }
 
     // 2. All 2-element sets {a, b} with 0 <= a < b < 600 (179,700 distinct sets).
-    let terms: Vec<u64> = (0..600i64).map(|i| elem_term(int_word(i))).collect();
-    let tag2 = set_tag(2);
+    let terms: Vec<Word128> = (0..600i64).map(|i| elem_term128(int_word128(i))).collect();
+    let tag2 = set_tag128(2);
     let mut set2 = HashSet::with_capacity(180_000);
     for a in 0..600 {
         for b in (a + 1)..600 {
@@ -189,10 +228,10 @@ fn f01_collision_resistance_small_ints_sets_and_tuples() {
     }
 
     // 3. All 2-tuples <<a, b>> with 0 <= a, b < 400 (160,000 distinct tuples).
-    let k1 = int_word(1);
-    let k2 = int_word(2);
-    let t1: Vec<u64> = (0..400i64).map(|i| entry_term(k1, int_word(i))).collect();
-    let t2: Vec<u64> = (0..400i64).map(|i| entry_term(k2, int_word(i))).collect();
+    let k1 = int_word128(1);
+    let k2 = int_word128(2);
+    let t1: Vec<Word128> = (0..400i64).map(|i| entry_term128(k1, int_word128(i))).collect();
+    let t2: Vec<Word128> = (0..400i64).map(|i| entry_term128(k2, int_word128(i))).collect();
     let mut tup2 = HashSet::with_capacity(160_000);
     for (a, &wa) in t1.iter().enumerate() {
         for (b, &wb) in t2.iter().enumerate() {
@@ -367,8 +406,8 @@ P == (x = {32, 222}) ~> (x = {121, 137})
 
 #[test]
 fn f04_fpset_2048_colliding_segment_keys_terminate_and_preserve_membership() {
-    // All keys share top 6 bits == 0 (segment 0).
-    let keys: Vec<u64> = (1..=2048u64).map(|i| (i << 1) | 1).collect();
+    // All keys share top 6 bits of `lo` == 0 (segment 0).
+    let keys: Vec<Fp128> = (1..=2048u64).map(|i| Fp128::new((i << 1) | 1, i.wrapping_mul(0x9E37_79B9_7F4A_7C15))).collect();
     assert!(keys.iter().all(|&k| FpSet::segment(k) == 0));
 
     // 1. Growing segmented table (`FpSet::new()` starts at 65,536 = 64 x 1,024).
@@ -387,7 +426,7 @@ fn f04_fpset_2048_colliding_segment_keys_terminate_and_preserve_membership() {
     }
     // Absent keys in the same segment must return None / false without looping.
     for j in 2049..=2100u64 {
-        let absent = (j << 1) | 1;
+        let absent = Fp128::new((j << 1) | 1, j);
         assert_eq!(FpSet::segment(absent), 0);
         assert_eq!(set.get(absent), None);
         assert!(!set.contains(absent));
@@ -401,7 +440,7 @@ fn f04_fpset_2048_colliding_segment_keys_terminate_and_preserve_membership() {
     }
     // Force growth across the 32,768 -> 65,536+ segmented threshold with keys in other segments.
     for j in 1..=16_000u64 {
-        let other = (1u64 << 58) | (j << 1) | 1;
+        let other = Fp128::new((1u64 << 58) | (j << 1) | 1, j);
         assert_eq!(small.put(other, 99_999), None);
     }
     assert!(small.segmented());
@@ -445,18 +484,8 @@ fn f04_model_check_1025_single_segment_states_seq_and_parallel() {
         "EVERYSTATE_PAR_CHUNK",
     ]);
 
-    // Compute 1,030 integers whose single-variable state fingerprint lands in segment 0.
-    fn mix64(mut x: u64) -> u64 {
-        x ^= x >> 30;
-        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x ^= x >> 27;
-        x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
-        x ^ (x >> 31)
-    }
-    let state_fp = |i: i64| -> u64 {
-        let term = mix64(int_word(i) ^ 0x9E37_79B9_7F4A_7C15);
-        mix64(term ^ 0x243F_6A88_85A3_08D3)
-    };
+    // Compute 1,030 integers whose single-variable 128-bit state fingerprint lands in segment 0.
+    let state_fp = |i: i64| -> Fp128 { fp_finish128(var_term128(0, int_word128(i))) };
     let mut vals: Vec<i64> = Vec::with_capacity(1030);
     let mut cand = 0i64;
     while vals.len() < 1030 {
@@ -800,4 +829,436 @@ fn f05_bitpack_does_not_materialize_huge_intervals_or_advisory_typeok() {
             elapsed
         );
     }
+}
+
+// ============================================================================
+// Polish Lane 1: 128-bit state identity (R-01), zero-slot FpSet (R-02),
+// bitpack elems() guards (R-05 / F-05), parallel JSON Print (N-1),
+// Interval/Inf membership (F-42), IsFiniteSet (R-14), kSubset eq (R-15),
+// and compositional ASSUME level check (R-20).
+// ============================================================================
+
+#[test]
+fn r01_r02_constructed_4elem_and_8elem_collisions_fail_across_all_five_modes() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::capture(&[
+        "EVERYSTATE_BITPACK",
+        "EVERYSTATE_STEP_CACHE",
+        "EVERYSTATE_PAR_MIN",
+        "EVERYSTATE_PAR_CHUNK",
+        "EVERYSTATE_VERIFY_DELTAS",
+    ]);
+    std::env::remove_var("EVERYSTATE_VERIFY_DELTAS");
+
+    let tla = r#"---- MODULE InitialOrbitCollision ----
+EXTENDS TLC
+CONSTANTS A, B
+VARIABLE owner
+Pool == {A, B}
+Init == (\E p \in Pool : owner = p) \/ (owner = A)
+Next == owner' \in Pool
+Perms == Permutations(Pool)
+Snapshot == <<owner>>
+Inv == owner \in Pool
+====
+"#;
+
+    // R-01: 4-element 64-bit additive collision pair.
+    let cfg_r01 = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANTS\n  Pool = {{48303,78738,153413,226702}}\n  A = {279361,387771,453003,514844}\n  B = 1\n";
+    for (mode, rc, out) in run_five_modes("InitialOrbitCollision", tla, cfg_r01, &[]) {
+        assert_eq!(rc, 12, "R-01 4-elem repro mode {mode} must exit 12, got {rc}: {out}");
+        assert_eq!(extract_u64_field(&out, "distinct"), Some(2), "R-01 mode {mode}: {out}");
+        assert!(out.contains("\"status\":\"invariant-init\""), "R-01 mode {mode}: {out}");
+    }
+
+    // R-02: 8-element empty-slot aliasing pair.
+    let cfg_r02 = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANTS\n  Pool = {{1058614,1129370,1244496,1269409,1341890,1440686,1445078,1564813}}\n  A = {2152755,2217469,2246655,2316192,2388579,2470696,2497904,2564263}\n  B = 1\n";
+    for (mode, rc, out) in run_five_modes("InitialOrbitCollision", tla, cfg_r02, &[]) {
+        assert_eq!(rc, 12, "R-02 8-elem repro mode {mode} must exit 12, got {rc}: {out}");
+        assert_eq!(extract_u64_field(&out, "distinct"), Some(2), "R-02 mode {mode}: {out}");
+        assert!(out.contains("\"status\":\"invariant-init\""), "R-02 mode {mode}: {out}");
+    }
+}
+
+#[test]
+fn r02_fpset_zero_and_sentinel_keys_never_alias_seq_and_parallel() {
+    const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
+    let special = [
+        Fp128::new(0, 0),
+        Fp128::new(0, 1),
+        Fp128::new(0, GOLDEN),
+        Fp128::new(0, u64::MAX),
+        Fp128::new(1, 0),
+        Fp128::new(1, 1),
+        Fp128::new(1, GOLDEN),
+        Fp128::new(GOLDEN, 0),
+        Fp128::new(GOLDEN, 1),
+        Fp128::new(GOLDEN, GOLDEN),
+        Fp128::new(u64::MAX, 0),
+        Fp128::new(u64::MAX, u64::MAX),
+    ];
+
+    // 1. Sequential `put` / `get` / `contains` / `has` across growth (unsegmented -> segmented).
+    let mut set = FpSet::with_capacity(16);
+    for (idx, &k) in special.iter().enumerate() {
+        let id = (idx as u32) + 100;
+        assert_eq!(set.get(k), None, "key {idx} ({k:?}) must initially be absent");
+        assert!(!set.contains(k));
+        assert!(!set.has(k));
+        assert_eq!(set.put(k, id), None, "first insert of {k:?} must succeed as unseen");
+        assert_eq!(set.put(k, id + 5000), Some(id), "duplicate insert of {k:?} must return original id");
+    }
+    assert_eq!(set.len(), special.len());
+    // Force growth well past segmented threshold.
+    for j in 2..=40_000u64 {
+        let k = Fp128::new(j.wrapping_mul(GOLDEN) | 1, j);
+        assert_eq!(set.put(k, j as u32), None);
+    }
+    assert!(set.segmented());
+    for (idx, &k) in special.iter().enumerate() {
+        let id = (idx as u32) + 100;
+        assert_eq!(set.get(k), Some(id), "key {k:?} must survive segmented grow without aliasing");
+        assert!(set.contains(k));
+        assert!(set.has(k));
+    }
+
+    // 2. Shared / owned parallel APIs (`put_shared`, `put_owned`, `insert_owned`) + concurrent readers.
+    let shared = Arc::new(FpSet::with_capacity(1 << 16));
+    let reader_set = shared.clone();
+    let reader = std::thread::spawn(move || {
+        for _ in 0..2000 {
+            for (idx, &k) in special.iter().enumerate() {
+                if let Some(got) = reader_set.get(k) {
+                    assert_eq!(got, (idx as u32) + 10, "torn or aliased read for {k:?}");
+                }
+            }
+        }
+    });
+    for (idx, &k) in special.iter().enumerate() {
+        let id = (idx as u32) + 10;
+        assert_eq!(shared.put_shared(k, id), Ok(None), "put_shared({k:?}) must be unseen");
+        assert_eq!(shared.put_shared(k, id + 999), Ok(Some(id)), "put_shared dup must match");
+    }
+    reader.join().unwrap();
+    assert_eq!(shared.len(), special.len());
+    for (idx, &k) in special.iter().enumerate() {
+        assert_eq!(shared.get(k), Some((idx as u32) + 10));
+        assert!(shared.has(k));
+    }
+
+    // 3. `insert_owned` path (used by parallel Claim).
+    let owned = FpSet::with_capacity(1 << 16);
+    for &k in &special {
+        assert_eq!(owned.insert_owned(k), Ok(true), "insert_owned({k:?}) must insert once");
+        assert_eq!(owned.insert_owned(k), Ok(false), "insert_owned({k:?}) duplicate must return false");
+    }
+    owned.add_len(special.len());
+    assert_eq!(owned.len(), special.len());
+    for &k in &special {
+        assert!(owned.has(k));
+    }
+}
+
+#[test]
+fn r05_bitpack_guarded_elems_prevent_oom_on_huge_eq_and_fcnset() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::capture(&["EVERYSTATE_BITPACK"]);
+
+    // R-05: Subset equality against a 1-billion-element interval (both short-circuited and direct).
+    let eq_short = r#"---- MODULE HugeIntervalEq ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = {}
+Next == UNCHANGED x
+TypeOK == x \in SUBSET {1, 2}
+Inv == (x = {}) \/ (x = 1..1000000000)
+====
+"#;
+    let eq_direct = r#"---- MODULE HugeIntervalEqFirst ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = {}
+Next == UNCHANGED x
+TypeOK == x \in SUBSET {1, 2}
+Inv == (x = 1..1000000000) \/ (x = {})
+====
+"#;
+    // Opus F-05: FcnSet membership with a 2-billion-element domain interval.
+    let fcn_neg = r#"---- MODULE HugeFcnSetNeg ----
+EXTENDS Naturals
+VARIABLE f
+Init == f = [i \in 1..2 |-> 0]
+Next == UNCHANGED f
+TypeOK == f \in [1..2 -> 0..1]
+Inv == ~(f \in [1..2000000000 -> 0..1])
+====
+"#;
+    let fcn_pos = r#"---- MODULE HugeFcnSetPos ----
+EXTENDS Naturals
+VARIABLE f
+Init == f = [i \in 1..2 |-> 0]
+Next == UNCHANGED f
+TypeOK == f \in [1..2 -> 0..1]
+Inv == f \in [1..2000000000 -> 0..1]
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+
+    for (name, tla, expect_rc) in [
+        ("HugeIntervalEq", eq_short, 0),
+        ("HugeIntervalEqFirst", eq_direct, 0),
+        ("HugeFcnSetNeg", fcn_neg, 0),
+        ("HugeFcnSetPos", fcn_pos, 12),
+    ] {
+        for bp in [None, Some("0")] {
+            match bp {
+                Some(v) => std::env::set_var("EVERYSTATE_BITPACK", v),
+                None => std::env::remove_var("EVERYSTATE_BITPACK"),
+            }
+            let t0 = Instant::now();
+            let (rc, out) = run_json(name, tla, cfg, &["-workers", "1"]);
+            let elapsed = t0.elapsed();
+            assert_eq!(rc, expect_rc, "R-05 {name} (bp={bp:?}) expected rc={expect_rc}, got {rc}: {out}");
+            assert!(elapsed.as_secs_f64() < 2.0, "R-05 {name} (bp={bp:?}) took {:?}", elapsed);
+        }
+    }
+}
+
+#[test]
+fn n1_parallel_json_printt_falls_back_cleanly_and_preserves_stderr() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::capture(&[
+        "EVERYSTATE_BITPACK",
+        "EVERYSTATE_PAR_MIN",
+        "EVERYSTATE_PAR_CHUNK",
+        "EVERYSTATE_STEP_CACHE",
+    ]);
+
+    let tla = r#"---- MODULE ParJsonPrint ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \in 0..3
+Next == x < 7 /\ x' = x + 1
+Inv == PrintT(x)
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    std::env::set_var("EVERYSTATE_BITPACK", "0");
+    std::env::set_var("EVERYSTATE_PAR_MIN", "1");
+    std::env::set_var("EVERYSTATE_PAR_CHUNK", "1");
+
+    let (rc1, out1, err1) = run_json_with_err("ParJsonPrint", tla, cfg, &["-workers", "1"]);
+    assert_eq!(rc1, 0, "seq json print failed: {out1}");
+    assert!(out1.trim_start().starts_with('{') && out1.contains("\"status\":\"ok\""), "stdout must be clean JSON: {out1}");
+
+    let (rc4, out4, err4) = run_json_with_err("ParJsonPrint", tla, cfg, &["-workers", "4"]);
+    assert_eq!(rc4, 0, "par json print failed: {out4}");
+    assert!(out4.trim_start().starts_with('{') && out4.contains("\"status\":\"ok\""), "parallel stdout must be clean JSON: {out4}");
+    assert_eq!(extract_u64_field(&out4, "distinct"), Some(8));
+    // Every state's PrintT(x) output must appear on stderr identically to sequential mode (none dropped).
+    for expected in 0..=7 {
+        let line = format!("{expected}\n");
+        assert!(err4.contains(&line), "parallel -json dropped PrintT({expected}); stderr was:\n{err4}");
+    }
+    assert_eq!(err4, err1, "parallel -json PrintT stderr must match sequential output");
+}
+
+#[test]
+fn f42_interval_and_inf_membership_matches_java_tlc() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::capture(&["EVERYSTATE_BITPACK"]);
+
+    // Java TLC IntervalValue.member: empty intervals (lo > hi) return FALSE for any value,
+    // while non-empty intervals error on non-integers and typed model values (and return FALSE
+    // only for untyped model values).
+    let ok_cases = [
+        ("StrNotInEmptyIv", "EXTENDS Integers", "\"a\" \\notin 1..0", ""),
+        ("StrNotInRevIv", "EXTENDS Integers", "\"a\" \\notin 5..2", ""),
+        ("TypedMvNotInEmptyIv", "EXTENDS Integers\nCONSTANT T_1", "T_1 \\notin 1..0", "CONSTANT T_1 = T_1\n"),
+        ("UntypedMvNotInIv", "EXTENDS Integers\nCONSTANT mv", "mv \\notin 1..2", "CONSTANT mv = mv\n"),
+        ("UntypedMvNotInNat", "EXTENDS Naturals\nCONSTANT mv", "mv \\notin Nat", "CONSTANT mv = mv\n"),
+    ];
+    for (name, hdr, expr, extra_cfg) in ok_cases {
+        let tla = format!("---- MODULE {name} ----\n{hdr}\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == x = 0 /\\ ({expr})\n====\n");
+        let cfg = format!("{extra_cfg}INIT Init\nNEXT Next\nINVARIANT Inv\n");
+        for bp in [None, Some("0")] {
+            match bp {
+                Some(v) => std::env::set_var("EVERYSTATE_BITPACK", v),
+                None => std::env::remove_var("EVERYSTATE_BITPACK"),
+            }
+            let (rc, out) = run_json(name, &tla, &cfg, &["-workers", "1"]);
+            assert_eq!(rc, 0, "F-42 valid {name} (bp={bp:?}) expected exit 0: {out}");
+        }
+    }
+
+    let err_cases = [
+        ("StrInNonEmptyIv", "EXTENDS Integers", "\"a\" \\in 1..2", ""),
+        ("StrNotInNonEmptyIv", "EXTENDS Integers", "\"a\" \\notin 1..2", ""),
+        ("TypedMvNotInNonEmptyIv", "EXTENDS Integers\nCONSTANT T_1", "T_1 \\notin 1..2", "CONSTANT T_1 = T_1\n"),
+        ("TypedMvNotInNat", "EXTENDS Naturals\nCONSTANT T_1", "T_1 \\notin Nat", "CONSTANT T_1 = T_1\n"),
+    ];
+    for (name, hdr, expr, extra_cfg) in err_cases {
+        let tla = format!("---- MODULE {name} ----\n{hdr}\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == x = 0 /\\ ({expr})\n====\n");
+        let cfg = format!("{extra_cfg}INIT Init\nNEXT Next\nINVARIANT Inv\n");
+        for bp in [None, Some("0")] {
+            match bp {
+                Some(v) => std::env::set_var("EVERYSTATE_BITPACK", v),
+                None => std::env::remove_var("EVERYSTATE_BITPACK"),
+            }
+            let (rc, out) = run_json(name, &tla, &cfg, &["-workers", "1"]);
+            assert!(rc != 0 && rc != 12, "F-42 error {name} (bp={bp:?}) must raise eval error, got rc={rc}: {out}");
+        }
+    }
+}
+
+#[test]
+fn r14_is_finite_set_undecidable_symbolic_sets_raise_eval_error() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::capture(&["EVERYSTATE_BITPACK"]);
+
+    let err_cases = [
+        ("FinNatDiffNat", "EXTENDS Naturals, FiniteSets", "Inv == IsFiniteSet(Nat \\ Nat)"),
+        ("NotFinNatDiffNat", "EXTENDS Naturals, FiniteSets", "Inv == ~IsFiniteSet(Nat \\ Nat)"),
+        ("FinNatCapInt", "EXTENDS Integers, FiniteSets", "Inv == IsFiniteSet(Nat \\cap Int)"),
+        ("FinFilterNat", "EXTENDS Naturals, FiniteSets", "Inv == IsFiniteSet({y \\in Nat : y < 0})"),
+        ("FinHigherOrder", "EXTENDS Naturals, FiniteSets", "Apply(F(_), S) == F(S)\nInv == Apply(IsFiniteSet, Nat \\ Nat)"),
+        ("FinInstance", "EXTENDS Naturals", "FS == INSTANCE FiniteSets\nInv == FS!IsFiniteSet(Nat \\ Nat)"),
+    ];
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for (name, hdr, def) in err_cases {
+        let tla = format!("---- MODULE {name} ----\n{hdr}\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n{def}\n====\n");
+        for bp in [None, Some("0")] {
+            match bp {
+                Some(v) => std::env::set_var("EVERYSTATE_BITPACK", v),
+                None => std::env::remove_var("EVERYSTATE_BITPACK"),
+            }
+            let (rc, out) = run_json(name, &tla, cfg, &["-workers", "1"]);
+            assert!(rc != 0 && rc != 12, "R-14 {name} (bp={bp:?}) must raise eval error, got rc={rc}: {out}");
+        }
+    }
+
+    // Decidable symbolic finiteness cases still match Java TLC (exit 0).
+    let ok_tla = r#"---- MODULE DecidableFinite ----
+EXTENDS Naturals, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv ==
+  /\ x = 0
+  /\ ~IsFiniteSet(Nat)
+  /\ IsFiniteSet({1, 2})
+  /\ ~IsFiniteSet(Nat \ {1})
+  /\ ~IsFiniteSet(Nat \ {})
+  /\ IsFiniteSet({1, 2} \ Nat)
+  /\ IsFiniteSet(Nat \cap {1, 2})
+  /\ IsFiniteSet([Nat -> {0}])
+====
+"#;
+    for bp in [None, Some("0")] {
+        match bp {
+            Some(v) => std::env::set_var("EVERYSTATE_BITPACK", v),
+            None => std::env::remove_var("EVERYSTATE_BITPACK"),
+        }
+        let (rc, out) = run_json("DecidableFinite", ok_tla, cfg, &["-workers", "1"]);
+        assert_eq!(rc, 0, "R-14 decidable cases (bp={bp:?}) must pass: {out}");
+    }
+}
+
+#[test]
+fn r15_ksubset_singleton_and_unknown_base_equality() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::capture(&["EVERYSTATE_BITPACK"]);
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+
+    // R-15 exact repro: S = [Nat -> {0}] has cardinality 1, so kSubset(2, S) = {} = kSubset(3, S).
+    let ne_tla = r#"---- MODULE KSubSingletonNe ----
+EXTENDS Naturals, FiniteSetsExt
+VARIABLE x
+S == [Nat -> {0}]
+Init == x = 0
+Next == UNCHANGED x
+Inv == kSubset(2, S) # kSubset(3, S)
+====
+"#;
+    for bp in [None, Some("0")] {
+        match bp {
+            Some(v) => std::env::set_var("EVERYSTATE_BITPACK", v),
+            None => std::env::remove_var("EVERYSTATE_BITPACK"),
+        }
+        let (rc, out) = run_json("KSubSingletonNe", ne_tla, cfg, &["-workers", "1"]);
+        assert_eq!(rc, 12, "R-15 kSubset(2, [Nat -> {{0}}]) # kSubset(3, [Nat -> {{0}}]) must violate Inv (rc=12), got {rc}: {out}");
+    }
+
+    let ok_tla = r#"---- MODULE KSubSingletonEq ----
+EXTENDS Naturals, FiniteSetsExt
+VARIABLE x
+S == [Nat -> {0}]
+Init == x = 0
+Next == UNCHANGED x
+Inv ==
+  /\ x = 0
+  /\ kSubset(2, S) = kSubset(3, S)
+  /\ kSubset(2, S) = {}
+  /\ kSubset(1, S) # kSubset(2, S)
+  /\ kSubset(2, Nat) # kSubset(3, Nat)
+  /\ kSubset(2, Nat) = kSubset(2, Nat)
+====
+"#;
+    for bp in [None, Some("0")] {
+        match bp {
+            Some(v) => std::env::set_var("EVERYSTATE_BITPACK", v),
+            None => std::env::remove_var("EVERYSTATE_BITPACK"),
+        }
+        let (rc, out) = run_json("KSubSingletonEq", ok_tla, cfg, &["-workers", "1"]);
+        assert_eq!(rc, 0, "R-15 valid kSubset equalities (bp={bp:?}) must pass: {out}");
+    }
+
+    // Unknown-cardinality symbolic base must raise an eval error rather than concluding inequality.
+    let unk_tla = r#"---- MODULE KSubUnknownBase ----
+EXTENDS Naturals, FiniteSetsExt
+VARIABLE x
+S == {y \in Nat : y = 1}
+Init == x = 0
+Next == UNCHANGED x
+Inv == kSubset(2, S) # kSubset(3, S)
+====
+"#;
+    std::env::remove_var("EVERYSTATE_BITPACK");
+    let (rc_u, out_u) = run_json("KSubUnknownBase", unk_tla, cfg, &["-workers", "1"]);
+    assert!(rc_u != 0 && rc_u != 12, "R-15 unknown-base kSubset inequality must error, got rc={rc_u}: {out_u}");
+}
+
+#[test]
+fn r20_compositional_constant_assume_accepted_and_nonconstant_rejected() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::capture(&["EVERYSTATE_BITPACK", "EVERYSTATE_DEBUG_ASSUMES"]);
+    std::env::remove_var("EVERYSTATE_BITPACK");
+    std::env::remove_var("EVERYSTATE_DEBUG_ASSUMES");
+
+    // R-20 exact repro: Keep ignores its parameter, so Keep(x) has compositional level 0.
+    let keep_tla = r#"---- MODULE KeepAssumeConst ----
+VARIABLE x
+Keep(a) == TRUE
+ASSUME Keep(x)
+Init == x = 0
+Next == UNCHANGED x
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\n";
+    let (rc, out) = run_json("KeepAssumeConst", keep_tla, cfg, &["-workers", "1"]);
+    assert_eq!(rc, 0, "R-20 Keep(a)==TRUE; ASSUME Keep(x) must exit 0: {out}");
+    let (rc_s, out_s) = run_json("KeepAssumeConst", keep_tla, cfg, &["--strict-sany", "-workers", "1"]);
+    assert_eq!(rc_s, 0, "R-20 --strict-sany must also exit 0: {out_s}");
+
+    // Non-constant short-circuited ASSUME must still fail at SANY level checking with exit 150.
+    let bad_tla = r#"---- MODULE NonConstAssume ----
+VARIABLE x
+ASSUME TRUE \/ x = 0
+Init == x = 0
+Next == UNCHANGED x
+====
+"#;
+    let (rc_b, out_b) = run_json("NonConstAssume", bad_tla, cfg, &["-workers", "1"]);
+    assert_eq!(rc_b, 150, "R-20 ASSUME TRUE \\/ x = 0 must exit 150, got {rc_b}: {out_b}");
 }

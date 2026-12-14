@@ -1311,6 +1311,9 @@ impl StateLayout {
                             Value::Set(s) if !has_filter_set(s) && s.enumerable() => s,
                             _ => return None,
                         };
+                        if cheap_enum_cost(sv).is_none_or(|c| c > 256) {
+                            return None;
+                        }
                         let mut m = 0u64;
                         for elem in sv.elems().ok()? {
                             let idx = sub.index_of(elem).ok()??;
@@ -4002,6 +4005,19 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
                     return None;
                 }
                 let sub = &self.layout.subset_doms[sub_id];
+                if let SetK::Interval(lo, hi) = &sv.k {
+                    let iv_len = if hi < lo { 0i128 } else { (*hi as i128) - (*lo as i128) + 1 };
+                    if iv_len > sub.elems.len() as i128 {
+                        return if matches!(expr, SetExpr::Field { .. } | SetExpr::Const(_)) {
+                            Some(BoolExpr::Const(false))
+                        } else {
+                            None
+                        };
+                    }
+                }
+                if cheap_enum_cost(&sv).is_none_or(|c| c > 256) {
+                    return None;
+                }
                 let es = sv.elems().ok()?;
                 let mut m = 0u64;
                 let mut missing = false;
@@ -4224,6 +4240,9 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
                         let fd = &self.layout.fcn_doms[fcn_id];
                         match &sv.k {
                             SetK::FcnSet(d, r) if !has_filter_set(d) && !has_filter_set(r) && d.enumerable() => {
+                                if cheap_enum_cost(d).is_none_or(|c| c > 256) {
+                                    return None;
+                                }
                                 let de = d.elems().ok()?;
                                 if de.len() != fd.dom.len() || !de.iter().zip(fd.dom.iter()).all(|(a, b)| matches!(val_eq(a, b), Ok(true))) {
                                     return None;
@@ -4384,6 +4403,9 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
             let rhs_expr = match y {
                 TypedExpr::Subset { sub_id: s2, expr: e2 } if s2 == sub_id => e2,
                 TypedExpr::Const(Value::Set(sv)) if !has_filter_set(&sv) && sv.enumerable() => {
+                    if cheap_enum_cost(&sv).is_none_or(|c| c > 256) {
+                        return None;
+                    }
                     let sub = &self.layout.subset_doms[sub_id];
                     let mut m = 0u64;
                     for e in sv.elems().ok()? {
@@ -5051,6 +5073,9 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
             VarDom::Subset(sub) => match te {
                 TypedExpr::Subset { sub_id, expr } if sub_id == info.table_id => Some(VarExpr::Subset(expr)),
                 TypedExpr::Const(Value::Set(sv)) if !has_filter_set(&sv) && sv.enumerable() => {
+                    if cheap_enum_cost(&sv).is_none_or(|c| c > 256) {
+                        return None;
+                    }
                     let mut m = 0u64;
                     for e in sv.elems().ok()? {
                         match sub.index_of(e) {
@@ -5225,6 +5250,9 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
                     let mask = word_mask::<W>(info.bits);
                     match &info.dom {
                         VarDom::Scalar(ScalarDom::Bool) => {
+                            if cheap_enum_cost(&sv).is_none_or(|c| c > 64) {
+                                return None;
+                            }
                             let mut vals = Vec::new();
                             for e in sv.elems().ok()? {
                                 if let Value::Bool(b) = e {
@@ -5251,6 +5279,9 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
                                 }
                                 return None;
                             }
+                            if cheap_enum_cost(&sv).is_none_or(|c| c > 1024) {
+                                return None;
+                            }
                             let mut vals = Vec::new();
                             for e in sv.elems().ok()? {
                                 let code = match e {
@@ -5262,6 +5293,9 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
                             return Some(BAction::AssignInVals { var_idx: vi, shift: info.shift, mask, vals });
                         }
                         VarDom::Scalar(sd @ ScalarDom::Enum { .. }) => {
+                            if cheap_enum_cost(&sv).is_none_or(|c| c > 1024) {
+                                return None;
+                            }
                             let mut vals = Vec::new();
                             for e in sv.elems().ok()? {
                                 vals.push(sd.encode(e)?);
@@ -5659,6 +5693,9 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
                     let res = match &info.dom {
                         VarDom::Fcn(fd) => {
                             if let SetK::FcnSet(d, r) = &sv.k {
+                                if cheap_enum_cost(d).is_none_or(|c| c > 256) || cheap_enum_cost(r).is_none_or(|c| c > 1024) {
+                                    return None;
+                                }
                                 let de = d.elems().ok()?;
                                 if de.len() != fd.dom.len() || !de.iter().zip(fd.dom.iter()).all(|(a, b)| matches!(val_eq(a, b), Ok(true))) {
                                     return None;
@@ -5680,6 +5717,9 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
                             }
                         }
                         VarDom::Scalar(ScalarDom::Bool) => {
+                            if cheap_enum_cost(&sv).is_none_or(|c| c > 64) {
+                                return None;
+                            }
                             let mut vals = Vec::new();
                             for e in sv.elems().ok()? {
                                 vals.push(self.encode_single_var(&info, e)?);
@@ -5702,6 +5742,9 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
                                     None
                                 }
                             } else {
+                                if cheap_enum_cost(&sv).is_none_or(|c| c > 1024) {
+                                    return None;
+                                }
                                 let mut vals = Vec::new();
                                 for e in sv.elems().ok()? {
                                     vals.push(self.encode_single_var(&info, e)?);
@@ -5710,6 +5753,9 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
                             }
                         }
                         VarDom::Scalar(ScalarDom::Enum { .. }) => {
+                            if cheap_enum_cost(&sv).is_none_or(|c| c > 1024) {
+                                return None;
+                            }
                             let mut vals = Vec::new();
                             for e in sv.elems().ok()? {
                                 vals.push(self.encode_single_var(&info, e)?);
@@ -5767,6 +5813,9 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
                     Value::Set(s) if !has_filter_set(s) && s.enumerable() => s,
                     _ => return None,
                 };
+                if cheap_enum_cost(sv).is_none_or(|c| c > 256) {
+                    return None;
+                }
                 let mut m = 0u64;
                 for elem in sv.elems().ok()? {
                     let idx = sub.index_of(elem).ok()??;

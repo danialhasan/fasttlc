@@ -83,27 +83,113 @@ pub const OUT: Id = u32::MAX - 2;
 
 /// The new value of a variable a successor changes.
 pub enum Put {
-    /// this value; `word` is its word
-    Id { id: Id, word: u64 },
+    /// this value; `word` is its 128-bit word
+    Id { id: Id, word: Word128 },
     /// the parent's value with these changes (values canonical); `id` names the list for `Applied`;
     /// `iops` are the same changes as ids and words (for `delta_word`), when they can be given so;
     /// `shift`, when the changes only replace elements whose old values are part of the leaf's key: what
-    /// they add to the parent's word, the same for every state the leaf applies to
-    Delta { id: u64, ops: Box<[DOp]>, iops: Option<Box<[IdOp]>>, shift: Option<u64> },
+    /// they add to the parent's 128-bit word, the same for every state the leaf applies to
+    Delta { id: u64, ops: Box<[DOp]>, iops: Option<Box<[IdOp]>>, shift: Option<Word128> },
 }
-/// A change (`DOp`) by the ids and words of its values.
+/// A change (`DOp`) by the ids and 128-bit words of its values.
 pub enum IdOp {
-    Bag { e: Id, we: u64, plus: bool },
-    Set { e: Id, we: u64, add: bool },
-    /// the path's keys (id, word), and the word of the new value
-    Exc { path: Box<[(Id, u64)]>, wv: u64 },
+    Bag { e: Id, we: Word128, plus: bool },
+    Set { e: Id, we: Word128, add: bool },
+    /// the path's keys (id, 128-bit word), and the 128-bit word of the new value
+    Exc { path: Box<[(Id, Word128)]>, wv: Word128 },
 }
 fn id_op(op: &DOp) -> Option<IdOp> {
     Some(match op {
-        DOp::Bag { e, plus } => IdOp::Bag { e: hc::id(e)?, we: value_word(e).ok()?, plus: *plus },
-        DOp::Set { e, add } => IdOp::Set { e: hc::id(e)?, we: value_word(e).ok()?, add: *add },
-        DOp::Exc { path, v } => IdOp::Exc { path: path.iter().map(|k| Some((hc::id(k)?, value_word(k).ok()?))).collect::<Option<Vec<_>>>()?.into_boxed_slice(), wv: value_word(v).ok()? },
+        DOp::Bag { e, plus } => IdOp::Bag { e: hc::id(e)?, we: value_word128(e).ok()?, plus: *plus },
+        DOp::Set { e, add } => IdOp::Set { e: hc::id(e)?, we: value_word128(e).ok()?, add: *add },
+        DOp::Exc { path, v } => IdOp::Exc { path: path.iter().map(|k| Some((hc::id(k)?, value_word128(k).ok()?))).collect::<Option<Vec<_>>>()?.into_boxed_slice(), wv: value_word128(v).ok()? },
     })
+}
+
+thread_local! {
+    /// Sidecar cache mapping `hashcons::Id` (< IMMEDIATE) to its cached 128-bit `Word128`.
+    /// Reset alongside `hashcons::reset()` in `Checker::new`, and cross-checked against
+    /// `ids.word(id)` (`lo`) on every lookup so stale entries cannot occur.
+    static WORD128_VEC: RefCell<Vec<Word128>> = const { RefCell::new(Vec::new()) };
+    static WORD128_PTR: std::cell::Cell<(*const Word128, usize)> = const { std::cell::Cell::new((std::ptr::null(), 0)) };
+}
+
+/// Clears the per-thread `Id -> Word128` sidecar cache (called alongside `hashcons::reset()`).
+pub fn reset_word128_cache() {
+    WORD128_VEC.with(|v| {
+        let mut v = v.borrow_mut();
+        v.clear();
+        WORD128_PTR.with(|p| p.set((v.as_ptr(), 0)));
+    });
+}
+
+#[inline(always)]
+fn immediate_word128(id: Id) -> Word128 {
+    if let Some(i) = hc::int_of(id) {
+        int_word128(i)
+    } else if id == hc::IMMEDIATE {
+        BOOL_FALSE_WORD128
+    } else {
+        BOOL_TRUE_WORD128
+    }
+}
+
+/// O(1) 128-bit word lookup for a canonical `hashcons::Id`.
+#[inline]
+pub fn word128_of_id(ids: hc::Local, id: Id) -> Word128 {
+    if id >= hc::IMMEDIATE {
+        return immediate_word128(id);
+    }
+    let lo = ids.word(id);
+    let (p, len) = WORD128_PTR.with(|c| c.get());
+    let idx = id as usize;
+    if idx < len {
+        // SAFETY: `WORD128_VEC` is thread-local and `WORD128_PTR` is refreshed on every resize/clear.
+        let w = unsafe { *p.add(idx) };
+        if w.lo == lo && !w.is_zero() {
+            return w;
+        }
+    }
+    word128_slow(id, hc::value(id))
+}
+
+/// O(1) 128-bit word lookup for a canonical `hashcons::Id` inside `hashcons::with_ids`.
+#[inline]
+pub fn word128_of_id_with(ids: &hc::Ids, id: Id) -> Word128 {
+    if id >= hc::IMMEDIATE {
+        return immediate_word128(id);
+    }
+    let lo = ids.word(id);
+    let (p, len) = WORD128_PTR.with(|c| c.get());
+    let idx = id as usize;
+    if idx < len {
+        // SAFETY: `WORD128_VEC` is thread-local and `WORD128_PTR` is refreshed on every resize/clear.
+        let w = unsafe { *p.add(idx) };
+        if w.lo == lo && !w.is_zero() {
+            return w;
+        }
+    }
+    word128_slow(id, ids.value(id))
+}
+
+#[inline]
+pub fn word128_id(id: Id) -> Word128 {
+    word128_of_id(hc::Local::get(), id)
+}
+
+#[cold]
+fn word128_slow(id: Id, v: Value) -> Word128 {
+    let w = value_word128(&v).expect("an interned value has a 128-bit word");
+    WORD128_VEC.with(|t| {
+        let mut t = t.borrow_mut();
+        let idx = id as usize;
+        if idx >= t.len() {
+            t.resize((idx + 1).next_power_of_two(), Word128::ZERO);
+        }
+        t[idx] = w;
+        WORD128_PTR.with(|p| p.set((t.as_ptr(), t.len())));
+    });
+    w
 }
 pub struct Tmpl {
     pub unit: u32,
@@ -152,8 +238,8 @@ fn ops_size(ops: &[DOp]) -> usize {
 fn iops_size(ops: &[IdOp]) -> usize {
     ops.iter()
         .map(|o| {
-            24 + match o {
-                IdOp::Exc { path, .. } => 16 * path.len(),
+            32 + match o {
+                IdOp::Exc { path, .. } => 24 * path.len(),
                 _ => 0,
             }
         })
@@ -219,6 +305,7 @@ pub struct Memo<T: Copy> {
 unsafe trait Zeroable {}
 unsafe impl Zeroable for u32 {}
 unsafe impl Zeroable for u64 {}
+unsafe impl Zeroable for Word128 {}
 unsafe impl<T: Zeroable> Zeroable for std::cell::Cell<T> {}
 unsafe impl<A: Zeroable, B: Zeroable, C: Zeroable> Zeroable for (A, B, C) {}
 // A bucket of zero bits has hashes 0 and no entries: rustc represents `None` of an `Option<Rc<_>>` as
@@ -275,8 +362,8 @@ impl<T: Copy + Default> Memo<T> {
 /// check), a list number one list of changes for the life of the thread.
 pub type Applied = Memo<Id>;
 
-/// The word of what a list of changes made of a value: (list, parent id) -> word. As `Applied`.
-pub type Words = Memo<u64>;
+/// The 128-bit word of what a list of changes made of a value: (list, parent id) -> word. As `Applied`.
+pub type Words = Memo<Word128>;
 
 /// What is at (value id, key id, kind of location): the element of a function (or `ABSENT`), or whether
 /// a value is in a set or bag (`IN` / `OUT`). Finding it again costs a binary search with full
@@ -494,10 +581,10 @@ impl Table {
         self.doms.borrow_mut()[slot] = (f, Some(d.clone()));
         Some(d)
     }
-    /// The word of the parent's value with the changes `ops` (numbered `list`) applied (`delta_word`),
+    /// The 128-bit word of the parent's value with the changes `ops` (numbered `list`) applied (`delta_word`),
     /// remembered.
     #[inline]
-    pub fn delta_word(&self, ids: hc::Local, parent: Id, list: u64, ops: &[IdOp]) -> Option<u64> {
+    pub fn delta_word(&self, ids: hc::Local, parent: Id, list: u64, ops: &[IdOp]) -> Option<Word128> {
         if let Some(w) = self.words.get(list, parent) {
             return Some(w);
         }
@@ -522,16 +609,16 @@ impl Table {
     }
 }
 
-/// The word (`value_word`) of the value with id `parent` after the changes `ops`, computed from the
+/// The 128-bit word (`value_word128`) of the value with id `parent` after the changes `ops`, computed from the
 /// parent's word without building that value: each change replaces the terms of the elements it
-/// changes (see `value::fn_tag`). None when a change would not apply (`apply_ops` would fail) or this
+/// changes (see `value::fn_tag128`). None when a change would not apply (`apply_ops` would fail) or this
 /// cannot tell; the value has to be built then.
-pub fn delta_word(t: &Table, ids: hc::Local, parent: Id, ops: &[IdOp]) -> Option<u64> {
+pub fn delta_word(t: &Table, ids: hc::Local, parent: Id, ops: &[IdOp]) -> Option<Word128> {
     if parent >= NOT_INTERNED {
         return None;
     }
     let sh = ids.shape(parent);
-    let mut w = ids.word(parent);
+    let mut w = word128_of_id(ids, parent);
     let mut len = sh.len as usize;
     // what earlier changes of the list did to the elements they touched: (key id, what is there now)
     let mut done: [(Id, Id); 8] = [(0, 0); 8];
@@ -561,15 +648,15 @@ pub fn delta_word(t: &Table, ids: hc::Local, parent: Id, ops: &[IdOp]) -> Option
                     return None;
                 }
                 if old > 0 {
-                    w = w.wrapping_sub(entry_term(*we, int_word(old)));
+                    w = w.wrapping_sub(entry_term128(*we, int_word128(old)));
                 } else {
-                    w = w.wrapping_sub(fn_tag(len)).wrapping_add(fn_tag(len + 1));
+                    w = w.wrapping_sub(fn_tag128(len)).wrapping_add(fn_tag128(len + 1));
                     len += 1;
                 }
                 if new > 0 {
-                    w = w.wrapping_add(entry_term(*we, int_word(new)));
+                    w = w.wrapping_add(entry_term128(*we, int_word128(new)));
                 } else {
-                    w = w.wrapping_sub(fn_tag(len)).wrapping_add(fn_tag(len - 1));
+                    w = w.wrapping_sub(fn_tag128(len)).wrapping_add(fn_tag128(len - 1));
                     len -= 1;
                 }
                 if nd == done.len() {
@@ -590,12 +677,12 @@ pub fn delta_word(t: &Table, ids: hc::Local, parent: Id, ops: &[IdOp]) -> Option
                 if (m == IN) == *add {
                     continue;
                 }
-                let te = elem_term(*we);
+                let te = elem_term128(*we);
                 if *add {
-                    w = w.wrapping_sub(set_tag(len)).wrapping_add(set_tag(len + 1)).wrapping_add(te);
+                    w = w.wrapping_sub(set_tag128(len)).wrapping_add(set_tag128(len + 1)).wrapping_add(te);
                     len += 1;
                 } else {
-                    w = w.wrapping_sub(set_tag(len)).wrapping_add(set_tag(len - 1)).wrapping_sub(te);
+                    w = w.wrapping_sub(set_tag128(len)).wrapping_add(set_tag128(len - 1)).wrapping_sub(te);
                     len -= 1;
                 }
                 if nd == done.len() {
@@ -617,13 +704,13 @@ pub fn delta_word(t: &Table, ids: hc::Local, parent: Id, ops: &[IdOp]) -> Option
     }
     Some(w)
 }
-/// What the changes `ops` of variable `var` add to its word, when they are EXCEPTs at keys whose old
+/// What the changes `ops` of variable `var` add to its 128-bit word, when they are EXCEPTs at keys whose old
 /// values are at locations of the leaf (`locs`, with the values `key`): the same for every state the
 /// leaf applies to, as those values are part of what selects it.
-fn key_shift(t: &Table, var: u32, ops: &[IdOp], locs: &[LocId], key: &[Id]) -> Option<u64> {
+fn key_shift(t: &Table, var: u32, ops: &[IdOp], locs: &[LocId], key: &[Id]) -> Option<Word128> {
     let ids = hc::Local::get();
     let mut seen: Vec<Id> = vec![];
-    let mut d = 0u64;
+    let mut d = Word128::ZERO;
     for op in ops {
         let IdOp::Exc { path, wv } = op else { return None };
         let (k, wk) = *path.first()?;
@@ -636,14 +723,14 @@ fn key_shift(t: &Table, var: u32, ops: &[IdOp], locs: &[LocId], key: &[Id]) -> O
         if old == ABSENT || old >= NOT_INTERNED {
             return None;
         }
-        let wold = ids.word(old);
+        let wold = word128_of_id(ids, old);
         let wnew = if path.len() == 1 { *wv } else { exc_word(t, ids, old, wold, &path[1..], *wv)? };
-        d = d.wrapping_add(entry_term(wk, wnew)).wrapping_sub(entry_term(wk, wold));
+        d = d.wrapping_add(entry_term128(wk, wnew)).wrapping_sub(entry_term128(wk, wold));
     }
     Some(d)
 }
-/// The word of the function `f` (word `w`) with `f[path]` replaced by a value of word `wv`.
-fn exc_word(t: &Table, ids: hc::Local, f: Id, w: u64, path: &[(Id, u64)], wv: u64) -> Option<u64> {
+/// The 128-bit word of the function `f` (word `w`) with `f[path]` replaced by a value of word `wv`.
+fn exc_word(t: &Table, ids: hc::Local, f: Id, w: Word128, path: &[(Id, Word128)], wv: Word128) -> Option<Word128> {
     if ids.shape(f).kind != hc::ShapeKind::Fcn {
         return None;
     }
@@ -652,9 +739,9 @@ fn exc_word(t: &Table, ids: hc::Local, f: Id, w: u64, path: &[(Id, u64)], wv: u6
     if old == ABSENT || old >= NOT_INTERNED {
         return None;
     }
-    let wold = ids.word(old);
+    let wold = word128_of_id(ids, old);
     let wnew = if path.len() == 1 { wv } else { exc_word(t, ids, old, wold, &path[1..], wv)? };
-    Some(w.wrapping_sub(entry_term(wk, wold)).wrapping_add(entry_term(wk, wnew)))
+    Some(w.wrapping_sub(entry_term128(wk, wold)).wrapping_add(entry_term128(wk, wnew)))
 }
 
 #[cold]
@@ -820,7 +907,7 @@ pub fn store(t: &mut Table, cur: &[Id], r: Recorded) -> bool {
                 }
                 // (an absolute value, even one equal to the parent's here: in another state it is not)
                 Write::Val(v) => match hc::id(v) {
-                    Some(x) => puts.push((i as u32, Put::Id { id: x, word: hc::word(x) })),
+                    Some(x) => puts.push((i as u32, Put::Id { id: x, word: word128_id(x) })),
                     None => return false,
                 },
             }
@@ -880,8 +967,8 @@ impl Recipe {
 /// A successor in `Rows`, in the order they were found.
 #[derive(Clone, Copy)]
 pub struct Found {
-    /// its fingerprint when it is known (0: to be computed from its row)
-    pub fp: u64,
+    /// its 128-bit fingerprint when it is known (`None`: to be computed from its row)
+    pub fp: Option<Word128>,
     /// the action that found it
     pub act: u32,
     /// where it is: a row of `Rows::ids` (below `RECIPE`), or `RECIPE` + its index in `recipes`
@@ -898,16 +985,16 @@ pub struct RowMeta {
 }
 pub const RECIPE: u32 = 1 << 31;
 impl RowMeta {
-    /// A row was added (after its ids), with its fingerprint (0: unknown).
+    /// A row was added (after its ids), with its fingerprint (`None`: unknown).
     #[inline]
-    pub fn added(&mut self, fp: u64) {
+    pub fn added(&mut self, fp: Option<Word128>) {
         self.found.push(Found { fp, act: self.cur_act, src: self.rows });
         self.rows += 1;
     }
     /// A successor that is to be built from a leaf, if it turns out to be new.
     #[inline]
-    pub fn recipe(&mut self, fp: u64, r: Recipe) {
-        self.found.push(Found { fp, act: self.cur_act, src: RECIPE + self.recipes.len() as u32 });
+    pub fn recipe(&mut self, fp: Word128, r: Recipe) {
+        self.found.push(Found { fp: Some(fp), act: self.cur_act, src: RECIPE + self.recipes.len() as u32 });
         self.recipes.push(r);
     }
     /// The recipe of successor `i`, if it is one.
@@ -973,7 +1060,7 @@ impl Rows {
             };
             self.ids.push(x);
         }
-        self.meta.added(0);
+        self.meta.added(None);
     }
     /// The value of a row's entry.
     pub fn value(&self, x: Id) -> Value {

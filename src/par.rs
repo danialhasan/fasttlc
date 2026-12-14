@@ -33,7 +33,7 @@
 //!
 //! Test hooks (environment): EVERYSTATE_PAR_MIN, EVERYSTATE_PAR_CHUNK (see `cli::par_config`) and
 //! EVERYSTATE_PAR_DEBUG (a summary of what the workers did, on standard error).
-use crate::checker::{Checker, Events, FpSet, ParConfig, NO_PARENT};
+use crate::checker::{Checker, Events, Fp128, FpSet, ParConfig, NO_PARENT};
 use crate::codec::*;
 use crate::eval::{set_stack_limit, StateData, StateRef};
 use crate::host::Host;
@@ -226,7 +226,7 @@ const SEEN: u8 = 2; // in the fingerprint set (a state of an earlier level): `fp
 
 /// One successor that the merge has to know about.
 struct Ent {
-    fp: u64,
+    fp: Fp128,
     act: u32,
     kind: u8,
     /// length of its serialized state in `ChunkOut::bytes` (0 = not sent)
@@ -250,42 +250,79 @@ struct ChunkOut {
     bytes: Vec<u8>,
     /// id mode: the candidates by group of the fingerprint set (see `Claim`), (fingerprint, entry), in
     /// order
-    by_group: Vec<Vec<(u64, u32)>>,
+    by_group: Vec<Vec<(Fp128, u32)>>,
     /// id mode: the candidates as numbers (`Dict`), `nv` per entry, instead of `bytes`
     nums: Vec<u32>,
 }
-/// Who found each fingerprint first in a level, as far as the workers can tell while they expand it
+/// Single 128-bit slot for `Firsts`: `lo == 0` is empty, `lo == 1` is being published by a winner of
+/// `CAS(0 -> 1)`, and `lo > 1` is a published 128-bit fingerprint (`hi` and initial `at` are written
+/// before publishing `lo` with `Release`).
+#[repr(C)]
+struct FirstSlot {
+    lo: std::sync::atomic::AtomicU64,
+    hi: std::sync::atomic::AtomicU64,
+    /// the complement of the earliest position (0: none yet)
+    at: std::sync::atomic::AtomicU64,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawFirstSlot(u64, u64, u64);
+const _: () = assert!(std::mem::size_of::<FirstSlot>() == std::mem::size_of::<RawFirstSlot>());
+const _: () = assert!(std::mem::align_of::<FirstSlot>() == std::mem::align_of::<RawFirstSlot>());
+
+fn zeroed_first_slots(n: usize) -> Box<[FirstSlot]> {
+    let b = vec![RawFirstSlot(0, 0, 0); n].into_boxed_slice();
+    // SAFETY: `FirstSlot` and `RawFirstSlot` have identical repr(C) size and alignment.
+    unsafe { Box::from_raw(Box::into_raw(b) as *mut [FirstSlot]) }
+}
+
+/// Who found each 128-bit fingerprint first in a level, as far as the workers can tell while they expand it
 /// (id mode, `Par::level_ids`): fingerprint -> the smallest position (state of the level, successor)
 /// it was found at so far. A worker that finds a fingerprint at a later position than one already
 /// noted drops it: that is not the occurrence the sequential search meets first. (Only a shortcut: the
 /// claim after the level decides; a fingerprint that finds no room here is a candidate.)
 struct Firsts {
-    keys: Box<[std::sync::atomic::AtomicU64]>,
-    /// the complement of the earliest position (0: none yet; zeroed memory is a table with nothing in it)
-    at: Box<[std::sync::atomic::AtomicU64]>,
+    slots: Box<[FirstSlot]>,
     mask: usize,
 }
 /// How far `Firsts::first` looks for a fingerprint's slot (a table that full makes candidates).
 const FIRSTS_PROBES: usize = 32;
 impl Firsts {
     fn new(cap: usize) -> Firsts {
-        Firsts { keys: crate::checker::zeroed_u64(cap), at: crate::checker::zeroed_u64(cap), mask: cap - 1 }
+        Firsts { slots: zeroed_first_slots(cap), mask: cap - 1 }
     }
     /// Notes that `fp` was found at `at`; false when it was found at an earlier position already.
     #[inline]
-    fn first(&self, fp: u64, at: u64) -> bool {
-        let k = if fp == 0 { 0x9E37_79B9_7F4A_7C15 } else { fp };
-        let mut i = (k as usize) & self.mask;
+    fn first(&self, fp: Fp128, at: u64) -> bool {
+        // Reserve `0` (empty) and `1` (publishing) without aliasing any fingerprint: conservatively
+        // keep `fp.lo <= 1` as a candidate so `Claim` resolves it with exact 128-bit identity.
+        if fp.lo <= 1 {
+            return true;
+        }
+        let mut i = (fp.lo as usize) & self.mask;
         for _ in 0..FIRSTS_PROBES {
-            let mut cur = self.keys[i].load(Ordering::Acquire);
+            let slot = &self.slots[i];
+            let cur = slot.lo.load(Ordering::Acquire);
             if cur == 0 {
-                cur = match self.keys[i].compare_exchange(0, k, Ordering::AcqRel, Ordering::Acquire) {
-                    Ok(_) => k,
-                    Err(x) => x,
-                };
-            }
-            if cur == k {
-                return !at > self.at[i].fetch_max(!at, Ordering::AcqRel);
+                match slot.lo.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => {
+                        slot.hi.store(fp.hi, Ordering::Relaxed);
+                        slot.at.store(!at, Ordering::Relaxed);
+                        slot.lo.store(fp.lo, Ordering::Release);
+                        return true;
+                    }
+                    Err(1) => return true,
+                    Err(other) if other == fp.lo => {
+                        if slot.hi.load(Ordering::Relaxed) == fp.hi {
+                            return !at > slot.at.fetch_max(!at, Ordering::AcqRel);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            } else if cur == 1 {
+                return true;
+            } else if cur == fp.lo && slot.hi.load(Ordering::Relaxed) == fp.hi {
+                return !at > slot.at.fetch_max(!at, Ordering::AcqRel);
             }
             i = (i + 1) & self.mask;
         }
@@ -430,6 +467,12 @@ impl Host for GuardHost {
         Err("not available".into())
     }
     fn print(&self, _: &str) {
+        worker_impure(IO);
+    }
+    fn eprint(&self, _: &str) {
+        worker_impure(IO);
+    }
+    fn print_spec(&self, _: &str) {
         worker_impure(IO);
     }
     fn now_ms(&self) -> f64 {
@@ -684,7 +727,7 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
     for i in 0..succs.len() {
         let t = &succs[i];
         let act = acts[i];
-        let fp: R<Option<u64>> = (|| {
+        let fp: R<Option<Fp128>> = (|| {
             level.set(lvl as i64 + 1);
             for c in &m.constraints {
                 if !ck.eval_pred(c, t, None)? {
@@ -708,7 +751,7 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
         let mut unseen = true;
         if let Some(fp) = fp {
             let (kind, word) = match fps.get(fp) {
-                Some(id) => (SEEN, id as u64),
+                Some(id) => (SEEN, Fp128::new(id as u64, 0)),
                 None => match local.put(fp, 0) {
                     Some(_) => (DUP, fp),
                     None => (CAND, fp),
@@ -904,7 +947,7 @@ fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, loca
 fn expand_init(ck: &Checker, s: &StateRef, local: &mut FpSet, out: &mut ChunkOut) -> Option<Event> {
     let m = ck.model;
     ck.ev.stats.level.set(1);
-    let fp: R<Option<u64>> = (|| {
+    let fp: R<Option<Fp128>> = (|| {
         for c in &m.constraints {
             if !ck.eval_pred(c, s, None)? {
                 return Ok(None);
@@ -1039,7 +1082,7 @@ struct Scratch {
     /// id mode: the ids of the parent, its successors, their fingerprints
     cur: Vec<crate::hashcons::Id>,
     idrows: RefCell<crate::stepcache::Rows>,
-    fps: Vec<Option<u64>>,
+    fps: Vec<Option<Fp128>>,
     /// the row of a candidate noted as a recipe
     recipe_row: Vec<crate::hashcons::Id>,
     /// numbered levels: this thread's ids of numbers, the parent's numbers, an encoding, a blank state
@@ -1192,7 +1235,7 @@ impl Drop for Engine {
 /// Merges the first `upto` states of a chunk of the level starting at state `a`: new states get ids (in
 /// order), their encodings go to `found`. `put` and `get` are the fingerprint set.
 #[allow(clippy::too_many_arguments)]
-fn merge_chunk(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, upto: usize, a: usize, lvl: u32, record: bool, found: &mut Batch, put: &mut dyn FnMut(u64, u32) -> Option<u32>, get: &dyn Fn(u64) -> Option<u32>) {
+fn merge_chunk(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, upto: usize, a: usize, lvl: u32, record: bool, found: &mut Batch, put: &mut dyn FnMut(Fp128, u32) -> Option<u32>, get: &dyn Fn(Fp128) -> Option<u32>) {
     let mut at = At::default();
     for k in 0..upto {
         merge_state(ck, de, c, k, &mut at, a, lvl, record, found, put, get);
@@ -1207,7 +1250,7 @@ struct At {
 /// `merge_chunk` for state `k` of the chunk alone, whose successors start `at` (which moves past them).
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &mut At, a: usize, lvl: u32, record: bool, found: &mut Batch, put: &mut dyn FnMut(u64, u32) -> Option<u32>, get: &dyn Fn(u64) -> Option<u32>) {
+fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &mut At, a: usize, lvl: u32, record: bool, found: &mut Batch, put: &mut dyn FnMut(Fp128, u32) -> Option<u32>, get: &dyn Fn(Fp128) -> Option<u32>) {
     let nvars = ck.model.vars.len();
     let sid = a + c.start + k;
     let (generated, entries) = c.src[k];
@@ -1243,7 +1286,7 @@ fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &
                 }
             }
             DUP => get(e.fp).expect("parallel search: a duplicate without its original"),
-            _ => e.fp as u32,
+            _ => e.fp.lo as u32,
         };
         if record {
             ck.succ[sid].push(id);
