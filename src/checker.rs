@@ -107,6 +107,14 @@ pub struct ParConfig {
     pub chunk: usize,
 }
 
+/// Returned by non-growing `FpSet` insertion methods when a segment or table lacks room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentFull;
+
+/// Cache-line-padded per-segment occupancy counter (prevents false sharing during parallel claim).
+#[repr(align(64))]
+struct SegCount(AtomicUsize);
+
 /// Open-addressing hash set of 64-bit fingerprints mapping to state ids.
 ///
 /// One thread writes it while others may read it (the parallel search merges a level while the workers
@@ -116,8 +124,9 @@ pub struct ParConfig {
 ///
 /// A large set is cut in `SEGMENTS` segments of consecutive slots, by the top bits of the fingerprint
 /// (`segment`, the same whatever the size of the set), and a fingerprint is looked for in its segment
-/// only (probing wraps around inside it): threads that insert fingerprints of disjoint sets of segments
-/// do not meet (`put_owned`, the parallel search's merge).
+/// only (probing wraps around inside it, strictly bounded by segment length): threads that insert
+/// fingerprints of disjoint sets of segments do not meet (`put_owned` / `insert_owned`, the parallel
+/// search's merge).
 pub struct FpSet {
     keys: Box<[AtomicU64]>, // 0 = empty
     /// The id of each fingerprint's state. An id of 0 is what an untouched slot holds and is never
@@ -125,14 +134,15 @@ pub struct FpSet {
     /// pages of this array untouched: they take no memory.
     ids: Box<[AtomicU32]>,
     size: AtomicUsize,
+    /// Per-segment occupancy when `segmented()` is true (empty when unsegmented so dummy placeholders
+    /// allocate nothing extra).
+    seg_sizes: Box<[SegCount]>,
     mask: usize,
     /// slots per segment - 1, and per segment (a set of one segment: `mask` and 0)
     seg_mask: usize,
     seg_len: usize,
 }
-/// The segments of a set of at least `SEGMENTED` slots (a smaller one has one segment: a segment of
-/// 1024 slots or more, at most half full, is far from full however its share of the fingerprints
-/// falls).
+/// The segments of a set of at least `SEGMENTED` slots (a smaller one has one segment).
 pub const SEGMENTS: usize = 64;
 const SEGMENTED: usize = SEGMENTS << 10;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering as AtOrd};
@@ -157,7 +167,12 @@ impl FpSet {
     /// `cap` must be a power of two.
     pub fn with_capacity(cap: usize) -> FpSet {
         let (seg_mask, seg_len) = Self::segs_for(cap);
-        FpSet { keys: zeroed_u64(cap), ids: zeroed_u32(cap), size: AtomicUsize::new(0), mask: cap - 1, seg_mask, seg_len }
+        let seg_sizes = if seg_len > 0 {
+            (0..SEGMENTS).map(|_| SegCount(AtomicUsize::new(0))).collect::<Vec<_>>().into_boxed_slice()
+        } else {
+            Box::new([])
+        };
+        FpSet { keys: zeroed_u64(cap), ids: zeroed_u32(cap), size: AtomicUsize::new(0), seg_sizes, mask: cap - 1, seg_mask, seg_len }
     }
     fn segs_for(cap: usize) -> (usize, usize) {
         if cap >= SEGMENTED { (cap / SEGMENTS - 1, cap / SEGMENTS) } else { (cap - 1, 0) }
@@ -165,6 +180,37 @@ impl FpSet {
     /// Whether the set is cut in segments (see `segment`).
     pub fn segmented(&self) -> bool {
         self.seg_len > 0
+    }
+    /// Maximum number of slots probed within a key's segment (equals `seg_len` when segmented,
+    /// or `keys.len()` when unsegmented).
+    #[inline(always)]
+    fn probe_limit(&self) -> usize {
+        self.seg_mask + 1
+    }
+    /// Number of keys currently stored in segment `seg`.
+    #[inline]
+    pub fn segment_len(&self, seg: usize) -> usize {
+        if self.segmented() {
+            self.seg_sizes[seg].0.load(AtOrd::Relaxed)
+        } else {
+            self.len()
+        }
+    }
+    /// Maximum occupancy across all segments.
+    pub fn max_seg_len(&self) -> usize {
+        if self.segmented() {
+            self.seg_sizes.iter().map(|c| c.0.load(AtOrd::Relaxed)).max().unwrap_or(0)
+        } else {
+            self.len()
+        }
+    }
+    #[inline]
+    fn seg_needs_grow_mut(&mut self, seg: usize) -> bool {
+        self.segmented() && *self.seg_sizes[seg].0.get_mut() * 4 >= self.seg_len * 3
+    }
+    #[inline]
+    fn seg_needs_grow(&self, seg: usize) -> bool {
+        self.segmented() && self.seg_sizes[seg].0.load(AtOrd::Relaxed) * 4 >= self.seg_len * 3
     }
     /// The slot where the search for a key starts.
     #[inline(always)]
@@ -186,16 +232,24 @@ impl FpSet {
         Self::segment_of(Self::key(fp))
     }
     /// `put` by one of several threads that insert at once, each into segments no other touches, while
-    /// nobody reads; Err(()) when the set would have to grow first (see `room`).
+    /// nobody reads; `Err(SegmentFull)` when the set or target segment would have to grow first (see `room`).
     #[inline]
-    pub fn put_owned(&self, fp: u64, id: u32) -> Result<Option<u32>, ()> {
-        if self.size.load(AtOrd::Relaxed) * 2 >= self.keys.len() {
-            return Err(());
+    pub fn put_owned(&self, fp: u64, id: u32) -> Result<Option<u32>, SegmentFull> {
+        let key = Self::key(fp);
+        let seg = Self::segment_of(key);
+        if self.size.load(AtOrd::Relaxed) * 2 >= self.keys.len() || self.seg_needs_grow(seg) {
+            return match self.get(fp) {
+                Some(x) => Ok(Some(x)),
+                None => Err(SegmentFull),
+            };
         }
-        Ok(self.insert(fp, id))
+        self.insert(fp, id)
     }
     pub fn len(&self) -> usize {
         self.size.load(AtOrd::Relaxed)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
     #[inline]
     fn key(fp: u64) -> u64 {
@@ -206,7 +260,7 @@ impl FpSet {
     pub fn get(&self, fp: u64) -> Option<u32> {
         let fp = Self::key(fp);
         let mut i = self.home(fp);
-        loop {
+        for _ in 0..self.probe_limit() {
             let k = self.keys[i].load(AtOrd::Acquire);
             if k == 0 {
                 return None;
@@ -216,60 +270,78 @@ impl FpSet {
             }
             i = self.next(i);
         }
+        None
     }
     /// Returns the existing id, or None after inserting `id`.
     #[inline]
     pub fn put(&mut self, fp: u64, id: u32) -> Option<u32> {
-        if *self.size.get_mut() * 2 >= self.keys.len() {
+        let key = Self::key(fp);
+        let seg = Self::segment_of(key);
+        loop {
+            if *self.size.get_mut() * 2 >= self.keys.len() || self.seg_needs_grow_mut(seg) {
+                self.grow();
+            }
+            let mut i = self.home(key);
+            for _ in 0..self.probe_limit() {
+                let k = *self.keys[i].get_mut();
+                if k == 0 {
+                    if id != 0 {
+                        *self.ids[i].get_mut() = id;
+                    }
+                    *self.keys[i].get_mut() = key;
+                    *self.size.get_mut() += 1;
+                    if self.segmented() {
+                        *self.seg_sizes[seg].0.get_mut() += 1;
+                    }
+                    return None;
+                }
+                if k == key {
+                    return Some(*self.ids[i].get_mut());
+                }
+                i = self.next(i);
+            }
+            // Target segment was completely full; grow and retry cleanly.
             self.grow();
         }
-        let fp = Self::key(fp);
-        let mut i = self.home(fp);
-        loop {
-            let k = *self.keys[i].get_mut();
-            if k == 0 {
-                if id != 0 {
-                    *self.ids[i].get_mut() = id;
-                }
-                *self.keys[i].get_mut() = fp;
-                *self.size.get_mut() += 1;
-                return None;
-            }
-            if k == fp {
-                return Some(*self.ids[i].get_mut());
-            }
-            i = self.next(i);
-        }
     }
-    /// `put` while other threads may be reading; Err(()) when the set would have to grow first.
+    /// `put` while other threads may be reading; `Err(SegmentFull)` when the set or target segment would have to grow first.
     #[inline]
-    pub fn put_shared(&self, fp: u64, id: u32) -> Result<Option<u32>, ()> {
-        if self.size.load(AtOrd::Relaxed) * 2 >= self.keys.len() {
+    pub fn put_shared(&self, fp: u64, id: u32) -> Result<Option<u32>, SegmentFull> {
+        let key = Self::key(fp);
+        let seg = Self::segment_of(key);
+        if self.size.load(AtOrd::Relaxed) * 2 >= self.keys.len() || self.seg_needs_grow(seg) {
             return match self.get(fp) {
                 Some(x) => Ok(Some(x)),
-                None => Err(()),
+                None => Err(SegmentFull),
             };
         }
-        Ok(self.insert(fp, id))
+        self.insert(fp, id)
     }
-    /// Inserts `fp` (with id 0) unless it is there; whether it was not. For threads that insert at once,
-    /// each into segments no other touches, while nobody reads, into a set with room for all they insert
-    /// (`room`); the size is theirs to update (`add_len`).
+    /// Inserts `fp` (with id 0) unless it is there; `Ok(true)` if inserted, `Ok(false)` if already
+    /// present, `Err(SegmentFull)` if the target segment has no free slot. For threads that insert at
+    /// once, each into segments no other touches, while nobody reads; the global size is theirs to
+    /// update (`add_len`).
     #[inline]
-    pub fn insert_owned(&self, fp: u64) -> bool {
-        let fp = Self::key(fp);
-        let mut i = self.home(fp);
-        loop {
+    pub fn insert_owned(&self, fp: u64) -> Result<bool, SegmentFull> {
+        let key = Self::key(fp);
+        let seg = Self::segment_of(key);
+        let mut i = self.home(key);
+        for _ in 0..self.probe_limit() {
             let k = self.keys[i].load(AtOrd::Relaxed);
             if k == 0 {
-                self.keys[i].store(fp, AtOrd::Relaxed);
-                return true;
+                self.keys[i].store(key, AtOrd::Relaxed);
+                if self.segmented() {
+                    let prev = self.seg_sizes[seg].0.load(AtOrd::Relaxed);
+                    self.seg_sizes[seg].0.store(prev + 1, AtOrd::Relaxed);
+                }
+                return Ok(true);
             }
-            if k == fp {
-                return false;
+            if k == key {
+                return Ok(false);
             }
             i = self.next(i);
         }
+        Err(SegmentFull)
     }
     /// Counts `n` fingerprints that `insert_owned` inserted.
     pub fn add_len(&self, n: usize) {
@@ -277,31 +349,36 @@ impl FpSet {
     }
     /// (only one thread inserts at a time into a segment)
     #[inline]
-    fn insert(&self, fp: u64, id: u32) -> Option<u32> {
-        let fp = Self::key(fp);
-        let mut i = self.home(fp);
-        loop {
+    fn insert(&self, fp: u64, id: u32) -> Result<Option<u32>, SegmentFull> {
+        let key = Self::key(fp);
+        let seg = Self::segment_of(key);
+        let mut i = self.home(key);
+        for _ in 0..self.probe_limit() {
             let k = self.keys[i].load(AtOrd::Relaxed);
             if k == 0 {
                 if id != 0 {
                     self.ids[i].store(id, AtOrd::Relaxed);
                 }
-                self.keys[i].store(fp, AtOrd::Release);
+                self.keys[i].store(key, AtOrd::Release);
                 self.size.fetch_add(1, AtOrd::Relaxed);
-                return None;
+                if self.segmented() {
+                    self.seg_sizes[seg].0.fetch_add(1, AtOrd::Relaxed);
+                }
+                return Ok(None);
             }
-            if k == fp {
-                return Some(self.ids[i].load(AtOrd::Relaxed));
+            if k == key {
+                return Ok(Some(self.ids[i].load(AtOrd::Relaxed)));
             }
             i = self.next(i);
         }
+        Err(SegmentFull)
     }
     /// Whether `fp` is in the set. (`&mut`: nobody else reads it, so the loads need no ordering.)
     #[inline]
     pub fn contains(&mut self, fp: u64) -> bool {
         let fp = Self::key(fp);
         let mut i = self.home(fp);
-        loop {
+        for _ in 0..self.probe_limit() {
             let k = *self.keys[i].get_mut();
             if k == 0 {
                 return false;
@@ -311,6 +388,7 @@ impl FpSet {
             }
             i = self.next(i);
         }
+        false
     }
     /// Whether `fp` is in the set, while one thread may be inserting: a key being inserted may not be
     /// seen yet (no id is read, so no ordering is needed).
@@ -318,7 +396,7 @@ impl FpSet {
     pub fn has(&self, fp: u64) -> bool {
         let fp = Self::key(fp);
         let mut i = self.home(fp);
-        loop {
+        for _ in 0..self.probe_limit() {
             let k = self.keys[i].load(AtOrd::Relaxed);
             if k == 0 {
                 return false;
@@ -328,6 +406,7 @@ impl FpSet {
             }
             i = self.next(i);
         }
+        false
     }
     /// Starts loading the slot where `fp` would be (a lookup of it soon after then waits less).
     #[inline]
@@ -347,9 +426,27 @@ impl FpSet {
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let _ = p;
     }
-    /// Whether `more` insertions fit without growing.
+    /// Whether `more` arbitrary insertions fit without growing (worst-case: all landing in the fullest segment).
     pub fn room(&self, more: usize) -> bool {
-        (self.len() + more) * 2 < self.keys.len()
+        if self.len().saturating_add(more).saturating_mul(2) >= self.keys.len() {
+            return false;
+        }
+        if self.segmented() {
+            self.max_seg_len().saturating_add(more).saturating_mul(4) < self.seg_len * 3
+        } else {
+            true
+        }
+    }
+    /// Whether `more` insertions with known per-segment counts `seg_more` fit without growing.
+    pub fn room_segments(&self, more: usize, seg_more: &[usize; SEGMENTS]) -> bool {
+        if self.len().saturating_add(more).saturating_mul(2) >= self.keys.len() {
+            return false;
+        }
+        if self.segmented() {
+            (0..SEGMENTS).all(|s| self.segment_len(s).saturating_add(seg_more[s]).saturating_mul(4) < self.seg_len * 3)
+        } else {
+            true
+        }
     }
     pub fn capacity(&self) -> usize {
         self.keys.len()
@@ -361,48 +458,91 @@ impl FpSet {
         debug_assert!(self.segmented() && cap >= self.capacity() && cap.is_power_of_two());
         let mut s = FpSet::with_capacity(cap);
         *s.size.get_mut() = self.len();
+        for seg in 0..SEGMENTS {
+            *s.seg_sizes[seg].0.get_mut() = self.segment_len(seg);
+        }
         s
     }
     /// Puts the fingerprints of segment `seg` of `old` into this set (larger, segmented: they go to the
     /// same segment). Threads that fill different segments at once do not meet.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn refill_segment(&self, old: &FpSet, seg: usize) {
+        let limit = self.probe_limit();
         for j in seg * old.seg_len..(seg + 1) * old.seg_len {
             let k = old.keys[j].load(AtOrd::Relaxed);
             if k == 0 {
                 continue;
             }
             let mut i = self.home(k);
-            while self.keys[i].load(AtOrd::Relaxed) != 0 {
+            let mut placed = false;
+            for _ in 0..limit {
+                if self.keys[i].load(AtOrd::Relaxed) == 0 {
+                    let id = old.ids[j].load(AtOrd::Relaxed);
+                    if id != 0 {
+                        self.ids[i].store(id, AtOrd::Relaxed);
+                    }
+                    self.keys[i].store(k, AtOrd::Relaxed);
+                    placed = true;
+                    break;
+                }
                 i = self.next(i);
             }
-            let id = old.ids[j].load(AtOrd::Relaxed);
-            if id != 0 {
-                self.ids[i].store(id, AtOrd::Relaxed);
-            }
-            self.keys[i].store(k, AtOrd::Relaxed);
+            assert!(placed, "FpSet::refill_segment: destination segment overflow");
         }
     }
     pub(crate) fn grow(&mut self) {
-        let cap = self.keys.len() * 2;
+        let mut cap = self.keys.len().checked_mul(2).expect("FpSet capacity overflow");
+        // Compute exact per-segment counts so growing (including unsegmented -> segmented transitions)
+        // always picks a capacity where every segment is strictly below 75% load.
+        let mut counts = [0usize; SEGMENTS];
+        if self.segmented() {
+            for (slot, sc) in counts.iter_mut().zip(self.seg_sizes.iter_mut()) {
+                *slot = *sc.0.get_mut();
+            }
+        } else if cap >= SEGMENTED {
+            for k in self.keys.iter_mut() {
+                let k = *k.get_mut();
+                if k != 0 {
+                    counts[Self::segment_of(k)] += 1;
+                }
+            }
+        }
+        if cap >= SEGMENTED {
+            let max_seg = counts.iter().copied().max().unwrap_or(0);
+            while max_seg.saturating_mul(4) >= (cap / SEGMENTS) * 3 {
+                cap = cap.checked_mul(2).expect("FpSet capacity overflow");
+            }
+        }
         let ok = std::mem::replace(&mut self.keys, zeroed_u64(cap));
         let oi = std::mem::replace(&mut self.ids, zeroed_u32(cap));
         self.mask = cap - 1;
         (self.seg_mask, self.seg_len) = Self::segs_for(cap);
+        self.seg_sizes = if self.seg_len > 0 {
+            counts.iter().map(|&c| SegCount(AtomicUsize::new(c))).collect::<Vec<_>>().into_boxed_slice()
+        } else {
+            Box::new([])
+        };
+        let limit = self.probe_limit();
         for (j, k) in ok.iter().enumerate() {
             let k = k.load(AtOrd::Relaxed);
             if k == 0 {
                 continue;
             }
             let mut i = self.home(k);
-            while *self.keys[i].get_mut() != 0 {
+            let mut placed = false;
+            for _ in 0..limit {
+                if *self.keys[i].get_mut() == 0 {
+                    *self.keys[i].get_mut() = k;
+                    let id = oi[j].load(AtOrd::Relaxed);
+                    if id != 0 {
+                        *self.ids[i].get_mut() = id;
+                    }
+                    placed = true;
+                    break;
+                }
                 i = self.next(i);
             }
-            *self.keys[i].get_mut() = k;
-            let id = oi[j].load(AtOrd::Relaxed);
-            if id != 0 {
-                *self.ids[i].get_mut() = id;
-            }
+            assert!(placed, "FpSet::grow: segment overflow after sizing");
         }
     }
 }
@@ -1310,50 +1450,89 @@ impl<'a> Checker<'a> {
 
     pub fn check_assumptions(&self) -> Option<CheckResult> {
         let ev = self.ev;
+        // F-06: debug output is strictly observational and opt-in ("1", "true", "TRUE", "2");
+        // it never suppresses or swallows assumption failures.
+        let debug_level: u8 = match std::env::var("EVERYSTATE_DEBUG_ASSUMES").as_deref() {
+            Ok("1") | Ok("true") | Ok("TRUE") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        };
+        let mut first_fail: Option<CheckResult> = None;
         for a in &self.model.root.assumes {
-            if a.axiom {
-                continue; // TLC does not evaluate AXIOMs
-            }
-            ev.set_state(&self.empty, None);
-            ev.init_mode.set(false);
             let at = loc_str(&a.e.loc, &a.module.to_string());
-            if std::env::var_os("EVERYSTATE_DEBUG_ASSUMES").is_some() {
-                // debugging aid: report every failing assumption instead of stopping at the first
-                if std::env::var("EVERYSTATE_DEBUG_ASSUMES").map_or(false, |v| v == "2") {
-                    eprintln!("CHECK {}", at);
+            // F-52: SANY requires every ASSUME / ASSUMPTION / AXIOM to have constant level (0),
+            // regardless of runtime short-circuiting or AXIOM runtime skipping.
+            let lvl = crate::modules::level_of(a.e);
+            if lvl > 0 {
+                let kind = if a.axiom { "axiom" } else { "assumption" };
+                let msg = format!(
+                    "Level error: {} {} must be level 0 (Constant), but has level {}.",
+                    kind, at, lvl
+                );
+                if debug_level >= 1 {
+                    eprintln!("{} {}: {}", if a.axiom { "AXIOM" } else { "ASSUME" }, at, msg);
                 }
-                match ev.eval(a.e, &None) {
-                    Ok(Value::Bool(true)) => {}
-                    Ok(v) => eprintln!("ASSUME {}: {}", at, if matches!(v, Value::Bool(false)) { "FALSE" } else { "not boolean" }),
-                    Err(e) => eprintln!("ASSUME {}: {}", at, self.describe_err(&e, false).replace('\n', " | ")),
+                let mut r = self.error(msg, None);
+                r.code = Some(2105);
+                r.print_summary = false;
+                if first_fail.is_none() {
+                    first_fail = Some(r);
+                }
+                if debug_level == 0 {
+                    return first_fail;
                 }
                 continue;
             }
-            match ev.eval(a.e, &None) {
+            if a.axiom {
+                continue; // TLC does not evaluate constant-level AXIOMs (SpecProcessor.assumptionIsAxiom)
+            }
+            ev.set_state(&self.empty, None);
+            ev.init_mode.set(false);
+            if debug_level >= 2 {
+                eprintln!("CHECK {}", at);
+            }
+            let fail = match ev.eval(a.e, &None) {
                 Err(e) => {
+                    if debug_level >= 1 {
+                        eprintln!("ASSUME {}: {}", at, self.describe_err(&e, false).replace('\n', " | "));
+                    }
                     let mut r = match *e {
                         Fail::Tla(t) => self.error(format!("Evaluating assumption {} failed.\n{}", at, t.msg), None),
                         _ => self.error(format!("Evaluating assumption {} failed.", at), None),
                     };
                     r.code = Some(2105);
                     r.print_summary = false;
-                    return Some(r);
+                    Some(r)
                 }
-                Ok(Value::Bool(true)) => {}
+                Ok(Value::Bool(true)) => None,
                 Ok(Value::Bool(false)) => {
+                    if debug_level >= 1 {
+                        eprintln!("ASSUME {}: FALSE", at);
+                    }
                     let mut r = self.result("assumption");
                     r.message = Some(format!("Assumption {} is false.", at));
                     r.print_summary = false;
-                    return Some(r);
+                    Some(r)
                 }
                 Ok(_) => {
+                    if debug_level >= 1 {
+                        eprintln!("ASSUME {}: not boolean", at);
+                    }
                     let mut r = self.error(format!("The assumption {} was not a boolean.", at), None);
                     r.print_summary = false;
-                    return Some(r);
+                    Some(r)
+                }
+            };
+            if let Some(r) = fail {
+                if first_fail.is_none() {
+                    first_fail = Some(r);
+                }
+                if debug_level == 0 {
+                    return first_fail;
                 }
             }
         }
-        None
+        first_fail
     }
 
     pub fn describe_err(&self, e: &Fail, with_loc: bool) -> String {
@@ -1867,6 +2046,13 @@ impl<'a> Checker<'a> {
         if let Some(r) = self.check_assumptions() {
             return r;
         }
+        // Zero-state catch-all guard (supports F-07 / F-08 / F-11): a module declaring state
+        // variables with no initial predicate configured must never silently succeed with 0 states.
+        if m.inits.is_empty() && !m.vars.is_empty() {
+            let mut r = self.error("The configuration file did not specify the initial state predicate.".into(), None);
+            r.print_summary = false;
+            return r;
+        }
         if let Some(r) = crate::bitpack::try_run(self, events) {
             return r;
         }
@@ -1914,6 +2100,11 @@ impl<'a> Checker<'a> {
         let ev = self.ev;
         self.last_progress = ev.host.borrow().now_ms();
         if m.inits.is_empty() {
+            if !m.vars.is_empty() {
+                let mut r = self.error("The configuration file did not specify the initial state predicate.".into(), None);
+                r.print_summary = false;
+                return r;
+            }
             return self.result("ok");
         }
         if m.actions.is_empty() {

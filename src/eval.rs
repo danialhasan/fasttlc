@@ -1897,11 +1897,11 @@ impl Evaluator {
             K::Ne => Ok(Value::Bool(!val_eq(&self.eval(&a[0], ctx)?, &self.eval(&a[1], ctx)?)?)),
             K::In => {
                 let x = self.eval(&a[0], ctx)?;
-                Ok(Value::Bool(self.eval_set(&a[1], ctx)?.contains(&x)?))
+                Ok(Value::Bool(self.at_node(self.eval_set(&a[1], ctx)?.contains(&x), n)?))
             }
             K::NotIn => {
                 let x = self.eval(&a[0], ctx)?;
-                Ok(Value::Bool(!self.eval_set(&a[1], ctx)?.contains(&x)?))
+                Ok(Value::Bool(!self.at_node(self.eval_set(&a[1], ctx)?.contains(&x), n)?))
             }
             K::Subseteq => {
                 let (mut x, mut y) = (self.eval_set(&a[0], ctx)?, self.eval_set(&a[1], ctx)?);

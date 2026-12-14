@@ -348,8 +348,8 @@ impl Claim {
                     if ei as usize >= self.upto[ci] {
                         break;
                     }
-                    // (`Par::level_ids` made room for every candidate)
-                    if self.fps.insert_owned(fp) {
+                    // (`Par::level_ids` made per-segment room for every candidate)
+                    if self.fps.insert_owned(fp).expect("parallel search: segment full during claim") {
                         wins.push((ci as u32, ei));
                     }
                 }
@@ -1130,15 +1130,23 @@ impl Engine {
             }
         }
     }
-    /// Makes room in the fingerprint set for `more` fingerprints; the workers move a segmented set.
-    fn make_room(&mut self, more: usize) {
+    /// Makes room in the fingerprint set for `more` fingerprints with per-segment counts `seg_more`;
+    /// the workers move a segmented set.
+    fn make_room_segments(&mut self, more: usize, seg_more: &[usize; crate::checker::SEGMENTS]) {
         let fps = Arc::get_mut(&mut self.fps).expect("parallel search: the fingerprint set is still shared");
         while !fps.segmented() {
             fps.grow();
         }
         let mut cap = fps.capacity();
-        while (fps.len() + more) * 2 >= cap {
-            cap *= 2;
+        loop {
+            let global_ok = fps.len().saturating_add(more).saturating_mul(2) < cap;
+            let seg_cap = cap / crate::checker::SEGMENTS;
+            let segs_ok = (0..crate::checker::SEGMENTS)
+                .all(|s| fps.segment_len(s).saturating_add(seg_more[s]).saturating_mul(4) < seg_cap * 3);
+            if global_ok && segs_ok {
+                break;
+            }
+            cap = cap.checked_mul(2).expect("parallel search: fingerprint set capacity overflow");
         }
         if cap == fps.capacity() {
             return;
@@ -1679,7 +1687,22 @@ impl Par {
             upto.push(e);
         }
         assert_eq!(pos, p, "parallel search: a part of the level is missing");
-        eng.make_room(cands);
+        let mut seg_more = [0usize; crate::checker::SEGMENTS];
+        for (ci, c) in chunks.iter().enumerate() {
+            let limit = upto[ci];
+            if limit == 0 {
+                continue;
+            }
+            for group in &c.by_group {
+                for &(fp, ei) in group {
+                    if ei as usize >= limit {
+                        break;
+                    }
+                    seg_more[FpSet::segment(fp)] += 1;
+                }
+            }
+        }
+        eng.make_room_segments(cands, &seg_more);
         let wins = (0..CLAIM_GROUPS).map(|_| Default::default()).collect();
         let claim = Arc::new(Claim { chunks, upto, fps: eng.fps.clone(), next: AtomicUsize::new(0), wins });
         let tb = ck.ev.host.borrow().now_ms();
@@ -1810,8 +1833,15 @@ impl Par {
                     None => break,
                 };
                 let c = pending.remove(&pos).unwrap();
-                let cands = c.ent.iter().filter(|e| e.kind == CAND).count();
-                if !whole || !job.fps.room(cands) {
+                let mut cands = 0usize;
+                let mut seg_more = [0usize; crate::checker::SEGMENTS];
+                for e in &c.ent {
+                    if e.kind == CAND {
+                        cands += 1;
+                        seg_more[FpSet::segment(e.fp)] += 1;
+                    }
+                }
+                if !whole || !job.fps.room_segments(cands, &seg_more) {
                     pending.insert(c.start, c);
                     early = false;
                     break;

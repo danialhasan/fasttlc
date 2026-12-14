@@ -758,6 +758,142 @@ fn all_comparable_with(elems: &[Value], v: &Value) -> bool {
     elems.iter().all(|e| compare(e, v).is_ok())
 }
 
+/// Cheap O(AST-size) upper bound on the number of elements `s.elems()` would allocate/inspect,
+/// computed WITHOUT materializing any interval, product, function set, or powerset (F-05).
+fn cheap_enum_cost(s: &SetV) -> Option<u64> {
+    match &s.k {
+        SetK::Enum(e) => Some(e.len() as u64),
+        SetK::Interval(lo, hi) => {
+            if *hi < *lo {
+                Some(0)
+            } else {
+                Some(((*hi as i128) - (*lo as i128) + 1).min(u64::MAX as i128) as u64)
+            }
+        }
+        SetK::Subset(b) => {
+            let nb = cheap_enum_cost(b)?;
+            if nb >= 27 {
+                Some(u64::MAX)
+            } else {
+                Some((1u64 << nb).saturating_add(nb))
+            }
+        }
+        SetK::FcnSet(d, r) => {
+            if d.is_provably_empty() {
+                return Some(1);
+            }
+            if r.is_provably_empty() && d.is_provably_nonempty() {
+                return Some(0);
+            }
+            let nd = cheap_enum_cost(d)?;
+            let nr = cheap_enum_cost(r)?;
+            let total = if nd == 0 {
+                1
+            } else if nr == 0 {
+                0
+            } else if nr == 1 {
+                1
+            } else if nd > 63 {
+                u64::MAX
+            } else {
+                nr.saturating_pow(nd as u32)
+            };
+            Some(total.saturating_add(nd).saturating_add(nr))
+        }
+        SetK::RecSet(_, ss) | SetK::Cross(ss) => {
+            if ss.iter().any(|x| x.is_provably_empty()) {
+                return Some(0);
+            }
+            let mut prod = 1u64;
+            let mut sum = 0u64;
+            for x in ss {
+                let c = cheap_enum_cost(x)?;
+                if c == 0 {
+                    return Some(0);
+                }
+                prod = prod.saturating_mul(c);
+                sum = sum.saturating_add(c);
+            }
+            Some(prod.saturating_add(sum))
+        }
+        SetK::Seq(b) => b.is_provably_empty().then_some(1),
+        SetK::KSubset(k, b) => {
+            if *k == 0 {
+                Some(1)
+            } else if *k < 0 || b.is_provably_empty() {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        SetK::Cup(a, b) => Some(cheap_enum_cost(a)?.saturating_add(cheap_enum_cost(b)?)),
+        SetK::Cap(a, b) => {
+            if a.is_provably_empty() || b.is_provably_empty() {
+                Some(0)
+            } else if a.enumerable() {
+                cheap_enum_cost(a)
+            } else if b.enumerable() {
+                cheap_enum_cost(b)
+            } else {
+                None
+            }
+        }
+        SetK::Diff(a, _) => {
+            if a.is_provably_empty() {
+                Some(0)
+            } else {
+                cheap_enum_cost(a)
+            }
+        }
+        SetK::Union(ss) => {
+            let mut sum = 0u64;
+            for x in ss {
+                sum = sum.saturating_add(cheap_enum_cost(x)?);
+            }
+            Some(sum)
+        }
+        SetK::Filter(_) => s.is_provably_empty().then_some(0),
+        SetK::Inf(_) | SetK::Any => None,
+    }
+}
+
+/// Checks whether a constant AST expression is cheap (non-materializing) to evaluate during
+/// unconfigured advisory `TypeOK` inference (F-05).
+fn advisory_const_expr_safe(n: N, depth: usize, seen: &mut HashSet<usize>) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match &n.e {
+        E::Num(_) | E::Str(..) | E::Bool(_) => true,
+        E::Op(K::SetEnum, xs) => xs.len() <= 256 && xs.iter().all(|x| advisory_const_expr_safe(x, depth + 1, seen)),
+        E::Op(K::Powerset, xs) => xs.iter().all(|x| advisory_const_expr_safe(x, depth + 1, seen)),
+        E::Op(K::FnSet, xs) | E::Op(K::Cross, xs) => xs.iter().all(|x| advisory_const_expr_safe(x, depth + 1, seen)),
+        E::App { args, sel: None, r, .. } => match r.get() {
+            Res::Decl(d) => !d.is_var && d.subst.get().is_none(),
+            Res::Def(d) => {
+                let d = d.resolved();
+                let nm = name_str(d.name);
+                if d.builtin.get().is_some() {
+                    matches!(nm.as_ref(), ".." | "+" | "-" | "*" | "BOOLEAN" | "Seq" | "Nat" | "Int" | "STRING" | "-.")
+                        && args.iter().all(|a| advisory_const_expr_safe(a, depth + 1, seen))
+                } else if d.inst.is_none() && d.params.is_empty() && args.is_empty() {
+                    let id = d as *const Def as usize;
+                    if !seen.insert(id) {
+                        return false;
+                    }
+                    let ok = d.body.get().is_some_and(|b| advisory_const_expr_safe(b, depth + 1, seen));
+                    seen.remove(&id);
+                    ok
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 #[derive(Clone)]
 enum ScalarDom {
     Bool,
@@ -806,6 +942,9 @@ impl ScalarDom {
                 Some(ScalarDom::IntRange { lo: *lo, hi: *hi, bits: bits_for(span as u64) })
             }
             _ => {
+                if cheap_enum_cost(s).is_none_or(|c| c > 1024) {
+                    return None;
+                }
                 let elems = s.elems().ok()?;
                 if elems.is_empty() || elems.len() > 256 {
                     return None;
@@ -893,6 +1032,22 @@ impl SubsetDom {
         if has_filter_set(s) || !s.enumerable() {
             return None;
         }
+        // F-05: Check interval / cardinality bounds BEFORE calling s.elems() so huge sets
+        // (such as `1..2147483647`) are rejected in O(1) without allocation.
+        if let SetK::Interval(lo, hi) = &s.k {
+            if *hi < *lo || *lo < i32::MIN as i64 || *hi > i32::MAX as i64 {
+                return None;
+            }
+            let span = (*hi as i128) - (*lo as i128) + 1;
+            if span <= 0 || span > 63 {
+                return None;
+            }
+            let elems: Vec<Value> = (*lo..=*hi).map(Value::Int).collect();
+            return Some(SubsetDom { elems, elem_kind: ValKind::Int, bits: span as u32, int_contig: Some((*lo, *hi)) });
+        }
+        if cheap_enum_cost(s).is_none_or(|c| c > 256) {
+            return None;
+        }
         let elems = s.elems().ok()?;
         if elems.is_empty() || elems.len() > 63 {
             return None;
@@ -964,6 +1119,18 @@ struct FcnDom {
 impl FcnDom {
     fn from_sets(dom_set: &SetV, rng_set: &SetV) -> Option<Self> {
         if has_filter_set(dom_set) || !dom_set.enumerable() {
+            return None;
+        }
+        // F-05: Check interval / cardinality bounds BEFORE calling dom_set.elems().
+        if let SetK::Interval(lo, hi) = &dom_set.k {
+            if *hi < *lo || *lo < i32::MIN as i64 || *hi > i32::MAX as i64 {
+                return None;
+            }
+            let span = (*hi as i128) - (*lo as i128) + 1;
+            if span <= 0 || span > 64 {
+                return None;
+            }
+        } else if cheap_enum_cost(dom_set).is_none_or(|c| c > 256) {
             return None;
         }
         let dom = dom_set.elems().ok()?;
@@ -1290,14 +1457,21 @@ fn note_int(h: &mut DomHints, x: i64) {
     h.int_hi = Some(h.int_hi.map_or(x, |a| a.max(x)));
 }
 
-fn collect_dom_from_pred(ev: &Evaluator, n: N, ctx: &C, hints: &mut [DomHints]) {
+fn eval_dom_const_node(ev: &Evaluator, n: N, ctx: &C, advisory: bool) -> Option<Value> {
+    if advisory && !advisory_const_expr_safe(n, 0, &mut HashSet::new()) {
+        return None;
+    }
+    eval_const_node(ev, n, ctx)
+}
+
+fn collect_dom_from_pred(ev: &Evaluator, n: N, ctx: &C, hints: &mut [DomHints], advisory: bool) {
     let mut conjs = Vec::new();
     flatten_conj(n, &mut Vec::new(), &mut conjs);
     for c in conjs {
         match &c.e {
             E::Op(K::In, a) if a.len() == 2 => {
                 if let Some(vi) = plain_var_idx(&a[0]) {
-                    if let Some(Value::Set(sv)) = eval_const_node(ev, &a[1], ctx) {
+                    if let Some(Value::Set(sv)) = eval_dom_const_node(ev, &a[1], ctx, advisory) {
                         if has_filter_set(&sv) {
                             continue;
                         }
@@ -1335,7 +1509,7 @@ fn collect_dom_from_pred(ev: &Evaluator, n: N, ctx: &C, hints: &mut [DomHints]) 
             E::Op(K::Subseteq, a) if a.len() == 2 => {
                 if let Some(vi) = plain_var_idx(&a[0]) {
                     if hints[vi].dom.is_none() {
-                        if let Some(Value::Set(sv)) = eval_const_node(ev, &a[1], ctx) {
+                        if let Some(Value::Set(sv)) = eval_dom_const_node(ev, &a[1], ctx, advisory) {
                             if let Some(sd) = SubsetDom::from_set(&sv) {
                                 hints[vi].dom = Some(VarDom::Subset(sd));
                             }
@@ -1345,7 +1519,7 @@ fn collect_dom_from_pred(ev: &Evaluator, n: N, ctx: &C, hints: &mut [DomHints]) 
             }
             E::Op(K::Eq, a) if a.len() == 2 => {
                 if let Some(vi) = plain_var_idx(&a[0]) {
-                    if let Some(val) = eval_const_node(ev, &a[1], ctx) {
+                    if let Some(val) = eval_dom_const_node(ev, &a[1], ctx, advisory) {
                         match &val {
                             Value::Bool(_) => hints[vi].is_bool = true,
                             Value::Int(i) => note_int(&mut hints[vi], *i),
@@ -1366,7 +1540,7 @@ fn collect_dom_from_pred(ev: &Evaluator, n: N, ctx: &C, hints: &mut [DomHints]) 
                                 if let Res::Def(ld) = lr.get() {
                                     if name_str(ld.resolved().name).as_ref() == "Len" {
                                         if let Some(vi) = plain_var_idx(&largs[0]) {
-                                            if let Some(Value::Int(bound)) = eval_const_node(ev, &args[1], ctx) {
+                                            if let Some(Value::Int(bound)) = eval_dom_const_node(ev, &args[1], ctx, advisory) {
                                                 let max_l = if op.as_ref() == "<" { bound.saturating_sub(1) } else { bound };
                                                 if max_l >= 0 && max_l <= 24 {
                                                     let cur = hints[vi].seq_len_bound.unwrap_or(0);
@@ -1391,7 +1565,7 @@ fn collect_dom_from_pred(ev: &Evaluator, n: N, ctx: &C, hints: &mut [DomHints]) 
                             E::Op(K::Domain, da) if da.len() == 1 => plain_var_idx(&da[0]),
                             E::App { args: ra, sel: None, r: rr, .. } if ra.len() == 2 => {
                                 let is_dotdot = matches!(rr.get(), Res::Def(rd) if name_str(rd.resolved().name).as_ref() == "..");
-                                if is_dotdot && matches!(eval_const_node(ev, &ra[0], ctx), Some(Value::Int(1))) {
+                                if is_dotdot && matches!(eval_dom_const_node(ev, &ra[0], ctx, advisory), Some(Value::Int(1))) {
                                     if let E::App { args: largs, sel: None, r: lr, .. } = &ra[1].e {
                                         if largs.len() == 1 {
                                             if let Res::Def(ld) = lr.get() {
@@ -1431,7 +1605,7 @@ fn collect_dom_from_pred(ev: &Evaluator, n: N, ctx: &C, hints: &mut [DomHints]) 
                                             _ => false,
                                         };
                                         if is_vi_idx {
-                                            if let Some(Value::Set(sv)) = eval_const_node(ev, &ia[1], ctx) {
+                                            if let Some(Value::Set(sv)) = eval_dom_const_node(ev, &ia[1], ctx, advisory) {
                                                 if !has_filter_set(&sv) {
                                                     hints[vi].seq_base = ScalarDom::from_set(&sv);
                                                 }
@@ -1501,13 +1675,13 @@ fn infer_layout(model: &Model) -> Option<StateLayout> {
     }
     let mut hints: Vec<DomHints> = (0..nv).map(|_| DomHints::default()).collect();
     for inv in &model.invariants {
-        collect_dom_from_pred(model.ev, inv.e, &inv.ctx, &mut hints);
+        collect_dom_from_pred(model.ev, inv.e, &inv.ctx, &mut hints, false);
     }
     for con in &model.constraints {
-        collect_dom_from_pred(model.ev, con.e, &con.ctx, &mut hints);
+        collect_dom_from_pred(model.ev, con.e, &con.ctx, &mut hints, false);
     }
     for init in &model.inits {
-        collect_dom_from_pred(model.ev, init.e, &init.ctx, &mut hints);
+        collect_dom_from_pred(model.ev, init.e, &init.ctx, &mut hints, false);
     }
     let mut seen = HashSet::new();
     for act in &model.actions {
@@ -1516,7 +1690,8 @@ fn infer_layout(model: &Model) -> Option<StateLayout> {
     // If `.cfg` omits `TypeOK` (common in reachability / property-only configs), consult any
     // pure state-level module definition named `TypeOK` / `TypeInv` / `TypeInvariant` strictly
     // as an ADVISORY hint. Soundness is preserved because every runtime write/index/append checks
-    // exact bounds and bails cleanly to the general Checker on any out-of-domain value.
+    // exact bounds and bails cleanly to the general Checker on any out-of-domain value, and
+    // `advisory = true` refuses to evaluate or materialize expensive/huge constant set expressions.
     let needs_more_hints = hints.iter().any(|h| h.dom.is_none() && h.seq_base.is_none());
     if needs_more_hints {
         for (nm, sym) in &model.root.syms.items {
@@ -1528,7 +1703,7 @@ fn infer_layout(model: &Model) -> Option<StateLayout> {
                 if d.params.is_empty() && d.builtin.get().is_none() && d.inst.is_none() {
                     if let Some(b) = d.body.get() {
                         if level_of(b) <= 1 && !impure(b, &mut HashSet::new()) {
-                            collect_dom_from_pred(model.ev, b, &None, &mut hints);
+                            collect_dom_from_pred(model.ev, b, &None, &mut hints, true);
                         }
                     }
                 }
@@ -3304,6 +3479,9 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
             Ok(Value::Set(sv)) if !has_filter_set(&sv) && sv.enumerable() => sv,
             Ok(_) | Err(Bail) => return Some(TypedExpr::Bail),
         };
+        if cheap_enum_cost(&sv).is_none_or(|c| c > 64) {
+            return None;
+        }
         let elems = match sv.elems() {
             Ok(es) if es.len() <= 64 => es.to_vec(),
             Ok(_) => return None,
@@ -3972,8 +4150,27 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
                             }
                         }
                         _ if sv.enumerable() => {
+                            // F-42 parity: do not swallow membership type errors for non-integer
+                            // symbolic constructors (Cross, RecSet, FcnSet, Seq, Subset, KSubset).
+                            if matches!(
+                                sv.k,
+                                SetK::Cross(_)
+                                    | SetK::RecSet(..)
+                                    | SetK::FcnSet(..)
+                                    | SetK::Seq(_)
+                                    | SetK::Subset(_)
+                                    | SetK::KSubset(..)
+                            ) {
+                                return None;
+                            }
+                            if cheap_enum_cost(&sv).is_none_or(|c| c > 256) {
+                                return None;
+                            }
                             let es = sv.elems().ok()?;
                             if es.is_empty() {
+                                if sv.contains(&Value::Int(0)).is_err() {
+                                    return None;
+                                }
                                 return if int_infallible(&ie, &[]) {
                                     Some(BoolExpr::Const(false))
                                 } else {
@@ -4568,6 +4765,9 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
             Ok(Value::Set(sv)) if !has_filter_set(&sv) && sv.enumerable() => sv,
             _ => return None,
         };
+        if cheap_enum_cost(&dom_sv).is_none_or(|c| c > 256) {
+            return None;
+        }
         let dom_es = dom_sv.elems().ok()?;
         let fcn_id = self.layout.fcn_doms.iter().position(|fd| {
             fd.dom.len() == dom_es.len() && fd.dom.iter().zip(dom_es.iter()).all(|(a, b)| matches!(val_eq(a, b), Ok(true)))
@@ -4587,6 +4787,9 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
             Ok(Value::Set(sv)) if !has_filter_set(&sv) && sv.enumerable() => sv,
             _ => return None,
         };
+        if cheap_enum_cost(&dom_sv).is_none_or(|c| c > 256) {
+            return None;
+        }
         let dom_es = dom_sv.elems().ok()?;
         let fd = self.layout.fcn_doms[fcn_id].clone();
         if dom_es.len() != fd.dom.len() || !dom_es.iter().zip(fd.dom.iter()).all(|(a, b)| matches!(val_eq(a, b), Ok(true))) {
@@ -4660,7 +4863,9 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
         match set_te {
             TypedExpr::Const(Value::Set(sv)) if !has_filter_set(&sv) && sv.enumerable() => {
                 // Single-variable small constant domain: unroll directly so `owner[Left(seat)]` folds to `FieldEq`!
-                if flat.len() == 1 {
+                // F-05: check cheap cardinality bound BEFORE calling `sv.elems()` so huge intervals
+                // go straight to `SetK::Interval` without materializing.
+                if flat.len() == 1 && cheap_enum_cost(&sv).is_some_and(|c| c <= 8) {
                     let elems = sv.elems().ok()?;
                     if elems.is_empty() {
                         return Some(BoolExpr::Const(forall));
@@ -4713,6 +4918,9 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
                         self.compile_quant_rec(forall, flat, i - 1, body, &inner)?
                     };
                     return Some(BoolExpr::QuantInt { forall, lo: *lo, hi: *hi, slot, body: Box::new(b) });
+                }
+                if cheap_enum_cost(&sv).is_none_or(|c| c > 4096) {
+                    return None;
                 }
                 let elems = sv.elems().ok()?.to_vec();
                 if elems.is_empty() {
@@ -4788,6 +4996,9 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
             Ok(Value::Set(sv)) if !has_filter_set(&sv) && sv.enumerable() => sv,
             Ok(_) | Err(Bail) => return Some(TypedExpr::Bail),
         };
+        if cheap_enum_cost(&sv).is_none_or(|c| c > 16) {
+            return None;
+        }
         let elems = sv.elems().ok()?.to_vec();
         if elems.is_empty() {
             return Some(TypedExpr::Bail);
@@ -5118,6 +5329,9 @@ impl<'a, W: PackedWord> BpComp<'a, W> {
                             return Some(BAction::ExistsIdx { count, slot, body: Box::new(b) });
                         }
                         // Unroll small general constant sets into BAction::Or
+                        if cheap_enum_cost(&sv).is_none_or(|c| c > 16) {
+                            return None;
+                        }
                         let elems = sv.elems().ok()?.to_vec();
                         if elems.len() <= 16 {
                             let mut branches = Vec::with_capacity(elems.len());

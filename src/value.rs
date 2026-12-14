@@ -148,49 +148,209 @@ impl SetV {
     pub fn reducible(&self) -> bool {
         matches!(self.k, SetK::Enum(_) | SetK::Interval(..))
     }
-    /// Is the set finite? An enumerable set is, and so is the set of k-subsets of a finite set, which
-    /// is kept as it is and never enumerated.
-    pub fn finite(&self) -> bool {
+    /// Is the set provably empty without enumerating infinite sub-expressions?
+    pub fn is_provably_empty(&self) -> bool {
+        if let Some(c) = self.cache.get() {
+            return c.is_empty();
+        }
         match &self.k {
-            SetK::KSubset(_, b) => self.enumerable() || b.finite(),
-            _ => self.enumerable(),
+            SetK::Enum(e) => e.is_empty(),
+            SetK::Interval(lo, hi) => *hi < *lo,
+            SetK::Subset(_) | SetK::Seq(_) | SetK::Inf(_) | SetK::Any => false,
+            SetK::FcnSet(d, r) => r.is_provably_empty() && d.is_provably_nonempty(),
+            SetK::RecSet(_, s) | SetK::Cross(s) => s.iter().any(|x| x.is_provably_empty()),
+            SetK::KSubset(k, b) => *k < 0 || (*k > 0 && b.is_provably_empty()),
+            SetK::Cup(a, b) => a.is_provably_empty() && b.is_provably_empty(),
+            SetK::Cap(a, b) => a.is_provably_empty() || b.is_provably_empty(),
+            SetK::Diff(a, _) => a.is_provably_empty(),
+            SetK::Union(ss) => ss.iter().all(|x| x.is_provably_empty()),
+            SetK::Filter(f) => f.s.is_provably_empty() || filter_pred_is_false(f),
+        }
+    }
+    /// Is the set provably non-empty without enumerating infinite sub-expressions?
+    pub fn is_provably_nonempty(&self) -> bool {
+        if let Some(c) = self.cache.get() {
+            return !c.is_empty();
+        }
+        match &self.k {
+            SetK::Enum(e) => !e.is_empty(),
+            SetK::Interval(lo, hi) => *hi >= *lo,
+            SetK::Subset(_) | SetK::Seq(_) | SetK::Inf(_) | SetK::Any => true,
+            SetK::FcnSet(d, r) => d.is_provably_empty() || r.is_provably_nonempty(),
+            SetK::RecSet(_, s) | SetK::Cross(s) => s.iter().all(|x| x.is_provably_nonempty()),
+            SetK::KSubset(k, _) => *k == 0,
+            SetK::Cup(a, b) => a.is_provably_nonempty() || b.is_provably_nonempty(),
+            SetK::Union(ss) => ss.iter().any(|x| x.is_provably_nonempty()),
+            SetK::Cap(..) | SetK::Diff(..) | SetK::Filter(_) => false,
+        }
+    }
+    /// Is the set provably a singleton (cardinality == 1) without enumerating infinite sets?
+    pub fn is_provably_singleton(&self) -> bool {
+        if let Some(c) = self.cache.get() {
+            return c.len() == 1;
+        }
+        match &self.k {
+            SetK::Enum(e) => e.len() == 1,
+            SetK::Interval(lo, hi) => *lo == *hi,
+            SetK::Subset(b) => b.is_provably_empty(),
+            SetK::FcnSet(d, r) => d.is_provably_empty() || (d.is_provably_nonempty() && r.is_provably_singleton()),
+            SetK::RecSet(_, s) | SetK::Cross(s) => s.iter().all(|x| x.is_provably_singleton()),
+            SetK::Seq(b) => b.is_provably_empty(),
+            SetK::KSubset(0, _) => true,
+            SetK::KSubset(1, b) => b.is_provably_singleton(),
+            _ => false,
+        }
+    }
+    fn has_at_least_two(&self) -> bool {
+        if let Some(c) = self.cache.get() {
+            return c.len() >= 2;
+        }
+        match &self.k {
+            SetK::Enum(e) => e.len() >= 2,
+            SetK::Interval(lo, hi) => (*hi as i128) - (*lo as i128) >= 1,
+            SetK::Subset(b) => b.is_provably_nonempty(),
+            SetK::Seq(b) => b.is_provably_nonempty(),
+            SetK::Inf(_) | SetK::Any => true,
+            SetK::FcnSet(d, r) => d.is_provably_nonempty() && r.has_at_least_two(),
+            SetK::RecSet(_, s) | SetK::Cross(s) => s.iter().all(|x| x.is_provably_nonempty()) && s.iter().any(|x| x.has_at_least_two()),
+            SetK::Cup(a, b) => a.has_at_least_two() || b.has_at_least_two(),
+            SetK::Union(ss) => ss.iter().any(|x| x.has_at_least_two()),
+            _ => false,
+        }
+    }
+    /// Is the set provably infinite?
+    pub fn is_provably_infinite(&self) -> bool {
+        match &self.k {
+            SetK::Inf(_) | SetK::Any => true,
+            SetK::Subset(b) => b.is_provably_infinite(),
+            SetK::Seq(b) => b.is_provably_nonempty(),
+            SetK::FcnSet(d, r) => {
+                if d.is_provably_empty() || r.is_provably_empty() || r.is_provably_singleton() {
+                    false
+                } else {
+                    (d.is_provably_nonempty() && r.is_provably_infinite())
+                        || (d.is_provably_infinite() && r.has_at_least_two())
+                }
+            }
+            SetK::RecSet(_, s) | SetK::Cross(s) => {
+                s.iter().all(|x| x.is_provably_nonempty()) && s.iter().any(|x| x.is_provably_infinite())
+            }
+            SetK::KSubset(k, b) => *k > 0 && b.is_provably_infinite(),
+            SetK::Cup(a, b) => a.is_provably_infinite() || b.is_provably_infinite(),
+            SetK::Union(ss) => ss.iter().any(|x| x.is_provably_infinite()),
+            SetK::Diff(a, b) => a.is_provably_infinite() && b.finite(),
+            SetK::Enum(_) | SetK::Interval(..) | SetK::Cap(..) | SetK::Filter(_) => false,
+        }
+    }
+    /// Is the set finite? Handles empty-domain/empty-factor/singleton-codomain symbolic sets as
+    /// well as enumerable sets and k-subsets of finite sets.
+    pub fn finite(&self) -> bool {
+        if self.is_provably_empty() || self.is_provably_singleton() {
+            return true;
+        }
+        match &self.k {
+            SetK::Enum(_) | SetK::Interval(..) => true,
+            SetK::Subset(b) => b.finite(),
+            SetK::FcnSet(d, r) => {
+                d.is_provably_empty()
+                    || (r.is_provably_empty() && d.is_provably_nonempty())
+                    || r.is_provably_singleton()
+                    || (d.finite() && r.finite())
+            }
+            SetK::RecSet(_, s) | SetK::Cross(s) => {
+                s.iter().any(|x| x.is_provably_empty()) || s.iter().all(|x| x.finite())
+            }
+            SetK::Seq(b) => b.is_provably_empty(),
+            SetK::Inf(_) | SetK::Any => false,
+            SetK::KSubset(k, b) => *k <= 0 || b.finite(),
+            SetK::Cup(a, b) => a.finite() && b.finite(),
+            SetK::Cap(a, b) => a.finite() || b.finite(),
+            SetK::Diff(a, _) => a.finite(),
+            SetK::Union(ss) => ss.iter().all(|x| x.finite()),
+            SetK::Filter(f) => f.s.finite() || filter_pred_is_false(f),
         }
     }
     pub fn enumerable(&self) -> bool {
+        if self.is_provably_empty() {
+            return true;
+        }
         match &self.k {
             SetK::Enum(_) | SetK::Interval(..) => true,
             SetK::Subset(b) => b.enumerable(),
-            SetK::FcnSet(d, r) => d.enumerable() && r.enumerable(),
-            SetK::RecSet(_, s) | SetK::Cross(s) => s.iter().all(|x| x.enumerable()),
-            SetK::Seq(_) | SetK::Inf(_) | SetK::Any => false,
-            SetK::KSubset(k, _) => *k == 0, // kSubset(0, S) = {{}} whatever S is
+            SetK::FcnSet(d, r) => {
+                d.is_provably_empty()
+                    || (r.is_provably_empty() && d.is_provably_nonempty())
+                    || (d.enumerable() && r.enumerable())
+            }
+            SetK::RecSet(_, s) | SetK::Cross(s) => {
+                s.iter().any(|x| x.is_provably_empty()) || s.iter().all(|x| x.enumerable())
+            }
+            SetK::Seq(b) => b.is_provably_empty(),
+            SetK::Inf(_) | SetK::Any => false,
+            SetK::KSubset(k, b) => *k <= 0 || b.is_provably_empty(), // kSubset(0, S) = {{}}; k < 0 or empty base => {}
             SetK::Cup(a, b) => a.enumerable() && b.enumerable(),
             SetK::Cap(a, b) => a.enumerable() || b.enumerable(),
             SetK::Diff(a, _) => a.enumerable(),
             SetK::Union(ss) => ss.iter().all(|x| x.enumerable()),
-            SetK::Filter(f) => f.s.enumerable(),
+            SetK::Filter(f) => f.s.enumerable() || filter_pred_is_false(f),
         }
     }
     pub fn size(&self) -> R<i64> {
+        if self.is_provably_empty() {
+            return Ok(0);
+        }
         Ok(match &self.k {
             SetK::Enum(e) => e.len() as i64,
-            SetK::Interval(lo, hi) => (hi - lo + 1).max(0),
+            SetK::Interval(lo, hi) => {
+                if hi < lo {
+                    0
+                } else {
+                    ((*hi as i128) - (*lo as i128) + 1).min(i64::MAX as i128) as i64
+                }
+            }
             SetK::Subset(b) => {
                 let n = b.size()?;
                 if n >= 62 { i64::MAX } else { 1i64 << n }
             }
             SetK::FcnSet(d, r) => {
-                let (r, d) = (r.size()?, d.size()?);
-                r.checked_pow(d.min(u32::MAX as i64) as u32).unwrap_or(i64::MAX)
+                if d.is_provably_empty() {
+                    return Ok(1);
+                }
+                if r.is_provably_empty() && d.is_provably_nonempty() {
+                    return Ok(0);
+                }
+                if r.is_provably_singleton() && d.is_provably_nonempty() {
+                    return Ok(1);
+                }
+                let (rv, dv) = (r.size()?, d.size()?);
+                if dv == 0 {
+                    1
+                } else if rv == 0 {
+                    0
+                } else if rv == 1 {
+                    1
+                } else {
+                    rv.checked_pow(dv.min(u32::MAX as i64) as u32).unwrap_or(i64::MAX)
+                }
             }
             SetK::RecSet(_, s) | SetK::Cross(s) => {
+                if s.iter().any(|x| x.is_provably_empty()) {
+                    return Ok(0);
+                }
                 let mut n: i64 = 1;
                 for x in s {
-                    n = n.saturating_mul(x.size()?);
+                    let sz = x.size()?;
+                    if sz == 0 {
+                        return Ok(0);
+                    }
+                    n = n.saturating_mul(sz);
                 }
                 n
             }
-            SetK::KSubset(k, b) if *k > 0 && b.enumerable() => {
+            SetK::Seq(b) if b.is_provably_empty() => 1,
+            SetK::KSubset(k, _) if *k < 0 => 0,
+            SetK::KSubset(0, _) => 1,
+            SetK::KSubset(k, b) if *k > 0 && b.finite() => {
                 // n choose k, through the short side of Pascal's triangle
                 let n = b.size()? as i128;
                 let k = (*k as i128).min(n - *k as i128);
@@ -286,11 +446,23 @@ impl SetV {
             }
             SetK::RecSet(names, sets) => {
                 let r = match v {
-                    Value::Record(r) if r.names.len() == names.len() => r,
-                    _ => return Ok(false),
+                    Value::Record(r) => r,
+                    // Empty tuple `<<>>` is the empty function / empty record in TLA+ (0 fields).
+                    Value::Tuple(t) if t.is_empty() => return Ok(names.is_empty()),
+                    Value::Model(m) => {
+                        return if model_type(*m).is_none() {
+                            Ok(false)
+                        } else {
+                            eval_err(format!("Attempted to check if the typed model value {} is an element of\n{}", str_of(*m), fmt_set(self)))
+                        };
+                    }
+                    _ => return eval_err(format!("Attempted to check if non-record\n{}\nis in the set of records:\n{}", fmt(v), fmt_set(self))),
                 };
-                for i in 0..names.len() {
-                    if r.names[i] != names[i] || !sets[i].contains(&r.vals[i])? {
+                if r.names.len() != names.len() || r.names[..] != names[..] {
+                    return Ok(false);
+                }
+                for (s, val) in sets.iter().zip(r.vals.iter()) {
+                    if !s.contains(val)? {
                         return Ok(false);
                     }
                 }
@@ -298,9 +470,20 @@ impl SetV {
             }
             SetK::Cross(sets) => {
                 let t = match v {
-                    Value::Tuple(t) if t.len() == sets.len() => t,
-                    _ => return Ok(false),
+                    Value::Tuple(t) => t,
+                    Value::Fcn(f) if f.dom.iter().all(|d| matches!(d, Value::Int(_))) => return Ok(false),
+                    Value::Model(m) => {
+                        return if model_type(*m).is_none() {
+                            Ok(false)
+                        } else {
+                            eval_err(format!("Attempted to check if the typed model value {} is an element of\n{}", str_of(*m), fmt_set(self)))
+                        };
+                    }
+                    _ => return eval_err(format!("Attempted to check if non-tuple\n{}\nis in the Cartesian product:\n{}", fmt(v), fmt_set(self))),
                 };
+                if t.len() != sets.len() {
+                    return Ok(false);
+                }
                 for i in 0..sets.len() {
                     if !sets[i].contains(&t[i])? {
                         return Ok(false);
@@ -311,7 +494,14 @@ impl SetV {
             SetK::Seq(base) => {
                 let t = match v {
                     Value::Tuple(t) => t,
-                    _ => return Ok(false),
+                    Value::Model(m) => {
+                        return if model_type(*m).is_none() {
+                            Ok(false)
+                        } else {
+                            eval_err(format!("Attempted to check if the typed model value {} is an element of\n{}", str_of(*m), fmt_set(self)))
+                        };
+                    }
+                    _ => return eval_err(format!("Attempted to check if the value:\n{}\nis in {}", fmt(v), fmt_set(self))),
                 };
                 for x in t.iter() {
                     if !base.contains(x)? {
@@ -428,12 +618,21 @@ impl SetV {
                 Ok(out)
             }
             SetK::FcnSet(dom, rng) => {
+                if dom.is_provably_empty() {
+                    return Ok(vec![empty_tuple()]);
+                }
+                if rng.is_provably_empty() && dom.is_provably_nonempty() {
+                    return Ok(vec![]);
+                }
                 self.enum_size("a set of functions")?;
                 let d = dom.elems()?;
+                if d.is_empty() {
+                    return Ok(vec![empty_tuple()]);
+                }
                 let r = rng.elems()?;
                 let n = d.len();
                 if r.is_empty() {
-                    return Ok(if n == 0 { vec![empty_tuple()] } else { vec![] });
+                    return Ok(vec![]);
                 }
                 let total = (r.len() as f64).powi(n as i32);
                 let mut out = Vec::with_capacity(total as usize);
@@ -523,9 +722,15 @@ impl SetV {
                 }
                 Ok(out)
             }
-            SetK::Seq(base) => eval_err(format!("Attempted to enumerate the non-enumerable set Seq({}).", fmt_set(base))),
+            SetK::Seq(base) => {
+                if base.is_provably_empty() {
+                    return Ok(vec![empty_tuple()]);
+                }
+                eval_err(format!("Attempted to enumerate the non-enumerable set Seq({}).", fmt_set(base)))
+            }
             SetK::Inf(_) => eval_err(format!("Attempted to enumerate the non-enumerable set {}.", fmt_set(self))),
             SetK::KSubset(0, _) => Ok(vec![Value::Set(empty_set())]),
+            SetK::KSubset(k, b) if *k < 0 || b.is_provably_empty() => Ok(vec![]),
             SetK::Any | SetK::KSubset(..) => eval_err(format!("Attempted to enumerate a non-enumerable set ({}).", fmt_set(self))),
             SetK::Cup(a, b) => {
                 if !(a.enumerable() && b.enumerable()) {
@@ -536,6 +741,9 @@ impl SetV {
                 sort_dedup(out)
             }
             SetK::Cap(a, b) => {
+                if a.is_provably_empty() || b.is_provably_empty() {
+                    return Ok(vec![]);
+                }
                 let (x, y) = if a.enumerable() {
                     (a, b)
                 } else if b.enumerable() {
@@ -552,6 +760,9 @@ impl SetV {
                 sort_dedup(out)
             }
             SetK::Diff(a, b) => {
+                if a.is_provably_empty() {
+                    return Ok(vec![]);
+                }
                 if !a.enumerable() {
                     return self.not_enum();
                 }
@@ -574,6 +785,9 @@ impl SetV {
                 sort_dedup(out)
             }
             SetK::Filter(f) => {
+                if f.s.is_provably_empty() || filter_pred_is_false(f) {
+                    return Ok(vec![]);
+                }
                 if !f.s.enumerable() {
                     return self.not_enum();
                 }
@@ -593,6 +807,21 @@ impl SetV {
             SetK::Union(_) => "UNION ...".to_string(),
             _ => fmt_set(self),
         }
+    }
+}
+
+fn is_trivially_false(n: N) -> bool {
+    match &n.e {
+        crate::ast::E::Bool(false) => true,
+        crate::ast::E::Op(crate::ast::K::Not, a) if a.len() == 1 => matches!(a[0].e, crate::ast::E::Bool(true)),
+        crate::ast::E::Op(crate::ast::K::And, a) => !a.is_empty() && is_trivially_false(&a[0]),
+        _ => false,
+    }
+}
+fn filter_pred_is_false(f: &FilterSet) -> bool {
+    match &f.node.e {
+        crate::ast::E::SetFilter { pred, .. } => is_trivially_false(pred),
+        _ => false,
     }
 }
 
@@ -856,6 +1085,29 @@ pub fn set_eq(a: &Rc<SetV>, b: &Rc<SetV>) -> R<bool> {
         if let (SetK::Inf(x), SetK::Inf(y)) = (&a.k, &b.k) {
             return Ok(x == y);
         }
+        if let (SetK::Seq(x), SetK::Seq(y)) = (&a.k, &b.k) {
+            return set_eq(x, y);
+        }
+        if let (SetK::FcnSet(d1, r1), SetK::FcnSet(d2, r2)) = (&a.k, &b.k) {
+            // Neither side is provably empty (those are enumerable above), so non-empty function sets
+            // are equal iff their domains and codomains agree.
+            if d1.is_provably_nonempty() && d2.is_provably_nonempty() && r1.is_provably_nonempty() && r2.is_provably_nonempty() {
+                return Ok(set_eq(d1, d2)? && set_eq(r1, r2)?);
+            }
+        }
+        if let (SetK::Cross(s1), SetK::Cross(s2)) = (&a.k, &b.k) {
+            if s1.iter().all(|x| x.is_provably_nonempty()) && s2.iter().all(|x| x.is_provably_nonempty()) {
+                if s1.len() != s2.len() {
+                    return Ok(false);
+                }
+                for (x, y) in s1.iter().zip(s2.iter()) {
+                    if !set_eq(x, y)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+        }
         // TLC (KSubsetValue.equals): two non-empty k-subset values are equal iff k and the base sets are
         if let (SetK::KSubset(k1, b1), SetK::KSubset(k2, b2)) = (&a.k, &b.k) {
             if *k1 > 0 && *k2 > 0 {
@@ -864,23 +1116,29 @@ pub fn set_eq(a: &Rc<SetV>, b: &Rc<SetV>) -> R<bool> {
         }
         // sets of records over the same fields with equal component sets
         if let (SetK::RecSet(n1, s1), SetK::RecSet(n2, s2)) = (&a.k, &b.k) {
-            if n1 == n2 {
-                let mut all = true;
+            if s1.iter().all(|x| x.is_provably_nonempty()) && s2.iter().all(|x| x.is_provably_nonempty()) {
+                if n1 != n2 {
+                    return Ok(false);
+                }
                 for (x, y) in s1.iter().zip(s2.iter()) {
                     if !set_eq(x, y)? {
-                        all = false;
-                        break;
+                        return Ok(false);
                     }
                 }
-                if all {
-                    return Ok(true);
+                return Ok(true);
+            }
+        }
+        if (a.is_provably_infinite() && b.finite()) || (b.is_provably_infinite() && a.finite()) {
+            return Ok(false);
+        }
+        if a.finite() && b.finite() {
+            if let (Ok(sa), Ok(sb)) = (a.size(), b.size()) {
+                if sa != sb {
+                    return Ok(false);
                 }
             }
         }
-        if ea != eb {
-            return Ok(false);
-        }
-        return eval_err("Attempted to check equality of two non-enumerable sets.".into());
+        return eval_err("Attempted to check equality of non-enumerable sets.".into());
     }
     let (x, y) = (a.elems()?, b.elems()?);
     if x.len() != y.len() {
@@ -1142,6 +1400,7 @@ impl Hasher {
 // - a set is `set_tag(n)` plus `elem_term(word of e)` for each element e.
 #[inline]
 fn mix_word(mut x: u64) -> u64 {
+    // SplitMix64 / Stafford Mix13 bijective avalanche mixer.
     x ^= x >> 30;
     x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x ^= x >> 27;
@@ -1149,36 +1408,54 @@ fn mix_word(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 #[inline]
+fn mix_word2(mut x: u64) -> u64 {
+    // Independent bijective avalanche mixer (MoreMur) with distinct shifts and multipliers.
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x3C79_AC49_2BA7_B653);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0x1C69_B3F7_4AC4_AE35);
+    x ^ (x >> 27)
+}
+#[inline]
 pub fn fn_tag(n: usize) -> u64 {
-    mix_word(0x0F17_C710_0000_0008 ^ ((n as u64) << 8))
+    mix_word(0x0F17_C710_9E37_79B8u64.wrapping_add(n as u64))
 }
 #[inline]
 pub fn set_tag(n: usize) -> u64 {
-    mix_word(0x05E7_5E75_0000_0007 ^ ((n as u64) << 8))
+    mix_word2(0x05E7_5E75_517C_C1B7u64.wrapping_add(n as u64))
 }
-/// The folded 128-bit product of `a` and `b` (as wyhash mixes two words): one multiplication.
+/// The folded 128-bit product of `a` and `b`.
 #[inline]
 fn mum(a: u64, b: u64) -> u64 {
     let m = (a as u128).wrapping_mul(b as u128);
     (m as u64) ^ ((m >> 64) as u64)
 }
+/// Non-linear, domain-separated per-entry term for additive function/tuple/record hashes.
+/// Both inputs are independently avalanched before non-linear combination so sums of terms
+/// cannot suffer structural multiplicative cancellation.
 #[inline]
 pub fn entry_term(wk: u64, wv: u64) -> u64 {
-    mum(wk ^ 0xA076_1D64_78BD_642F, wv ^ 0xE703_7ED1_A0B4_28DB)
+    let a = mix_word(wk ^ 0xA076_1D64_78BD_642F);
+    let b = mix_word2(wv ^ 0xE703_7ED1_A0B4_28DB);
+    mix_word(mum(a, b) ^ a.rotate_left(23) ^ b.rotate_right(17))
 }
+/// Non-linear, two-round per-element term for additive set hashes.
 #[inline]
 pub fn elem_term(we: u64) -> u64 {
-    mum(we ^ 0x8EBC_6AF0_9C88_C6E3, 0x5899_65CC_7537_4CC3)
+    let a = mix_word(we ^ 0x8EBC_6AF0_9C88_C6E3);
+    mix_word2(a.wrapping_add(0x5899_65CC_7537_4CC3))
 }
 /// The words of an integer and a string (as `value_word` has them).
 #[inline]
 pub fn int_word(i: i64) -> u64 {
-    1 ^ ((i as u64) << 4)
+    mix_word((i as u64) ^ 0x2545_F491_4F6C_DD1D)
 }
 #[inline]
 pub fn str_word(s: StrId) -> u64 {
-    str_hash(s).rotate_left(5) ^ 4
+    mix_word2(str_hash(s) ^ 0x5752_94D0_49BB_1331)
 }
+const BOOL_FALSE_WORD: u64 = 0x6A09_E667_F3BC_C908;
+const BOOL_TRUE_WORD: u64 = 0xBB67_AE85_84CA_A73B;
 /// The 64-bit word that stands for a value in a hash: a tagged scalar, or the (cached) word of a
 /// composite (see `fn_tag`). It depends only on the content of the value.
 #[inline]
@@ -1187,13 +1464,13 @@ pub fn value_word(v: &Value) -> R<u64> {
         Value::Int(i) => int_word(*i),
         Value::Bool(b) => {
             if *b {
-                3
+                BOOL_TRUE_WORD
             } else {
-                2
+                BOOL_FALSE_WORD
             }
         }
         Value::Str(s) => str_word(*s),
-        Value::Model(m) => str_hash(*m).rotate_left(11) ^ 9,
+        Value::Model(m) => mix_word2(str_hash(*m) ^ 0x4D0D_E1F1_C710_9E37),
         Value::Tuple(t) => {
             let c = t.h.get();
             if c != 0 {
@@ -1262,8 +1539,8 @@ impl Hasher {
                     let mut w;
                     if let SetK::Interval(lo, hi) = &s.k {
                         // the same as the enumerated set, without materializing it
-                        let n = (hi - lo + 1).max(0);
-                        w = set_tag(n as usize);
+                        let n = if hi < lo { 0 } else { ((*hi as i128) - (*lo as i128) + 1) as usize };
+                        w = set_tag(n);
                         for i in *lo..=*hi {
                             w = w.wrapping_add(elem_term(int_word(i)));
                         }
