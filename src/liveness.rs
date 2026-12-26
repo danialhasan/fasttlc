@@ -1463,7 +1463,7 @@ struct Graph<'g> {
     ea: &'g [L],
 }
 
-fn describe(e: &Fail) -> String {
+pub(crate) fn describe(e: &Fail) -> String {
     match e {
         Fail::Tla(t) => t.msg.clone(),
         Fail::Check { message, .. } => message.clone(),
@@ -1835,7 +1835,7 @@ pub(crate) fn model_uses_trace(model: &Model) -> bool {
     false
 }
 
-fn action_to_record(model: &Model, action: Option<usize>, stuttering: bool) -> Value {
+fn action_to_record(model: &Model, action: Option<usize>) -> Value {
     use crate::stdlib::js_names;
     let mk_loc = |loc: &[u32; 4], module: &str| {
         make_record(
@@ -1849,12 +1849,6 @@ fn action_to_record(model: &Model, action: Option<usize>, stuttering: bool) -> V
             ],
         )
     };
-    if stuttering {
-        return make_record(
-            &js_names(&["name", "location"]),
-            vec![Value::Str(str_id("Stuttering")), mk_loc(&[0; 4], "")],
-        );
-    }
     if let Some(ai) = action {
         if let Some(a) = model.actions.get(ai) {
             let loc_rec = mk_loc(&a.loc, &a.module);
@@ -1871,7 +1865,27 @@ fn action_to_record(model: &Model, action: Option<usize>, stuttering: bool) -> V
             );
         }
     }
-    make_record(&js_names(&["name", "location"]), vec![Value::Str(str_id("Unknown")), mk_loc(&[0; 4], "")])
+    make_record(&js_names(&["name", "location"]), vec![Value::Str(str_id("UnnamedAction")), mk_loc(&[0; 4], "--TLA+ BUILTINS--")])
+}
+
+/// The record a trace state contributes to `TLCExt!CounterExample`: the value of the ALIAS if the
+/// configuration names one, else (or if the ALIAS cannot be evaluated) the variables of the state.
+fn trace_state_record(model: &Model, var_names: &[Name], cur: &StateRef, nxt: &StateRef, level: i64) -> Value {
+    if let Some(p) = &model.alias {
+        let ev = model.ev;
+        ev.set_state(cur, Some(nxt));
+        ev.init_mode.set(false);
+        ev.prime_depth.set(0);
+        ev.call_depth.set(0);
+        ev.n_assigned.set(0);
+        let saved = ev.stats.level.replace(level);
+        let alias = ev.eval(p.e, &p.ctx);
+        ev.stats.level.set(saved);
+        if let Ok(r @ Value::Record(_)) = alias {
+            return r;
+        }
+    }
+    crate::stdlib::state_to_record(var_names, cur)
 }
 
 /// Builds a Java TLC-compatible `TLCExt!CounterExample` record `[action |-> ..., state |-> ...]`
@@ -1887,10 +1901,15 @@ pub fn build_counterexample(model: &Model, result: &CheckResult) -> Value {
     let mut state_nodes: Vec<Value> = Vec::with_capacity(steps.len());
     let mut action_edges: Vec<Value> = Vec::new();
     for (i, step) in steps.iter().enumerate() {
-        let st_rec = crate::stdlib::state_to_record(&var_names, &step.state);
+        let nxt = match (steps.get(i + 1), result.loop_to) {
+            (Some(n), _) => &n.state,
+            (None, Some(l)) if l >= 0 && (l as usize) < steps.len() => &steps[l as usize].state,
+            _ => &step.state,
+        };
+        let st_rec = trace_state_record(model, &var_names, &step.state, nxt, i as i64 + 1);
         let node = Value::Tuple(TupleV::rc(vec![Value::Int((i + 1) as i64), st_rec]));
         if i > 0 {
-            let act_rec = action_to_record(model, step.action, false);
+            let act_rec = action_to_record(model, step.action);
             let edge = Value::Tuple(TupleV::rc(vec![state_nodes[i - 1].clone(), act_rec, node.clone()]));
             action_edges.push(edge);
         }
@@ -1898,7 +1917,7 @@ pub fn build_counterexample(model: &Model, result: &CheckResult) -> Value {
     }
     if let Some(loop_idx) = result.loop_to {
         if loop_idx >= 0 && (loop_idx as usize) < state_nodes.len() {
-            let act_rec = action_to_record(model, result.loop_action, false);
+            let act_rec = action_to_record(model, result.loop_action);
             let edge = Value::Tuple(TupleV::rc(vec![
                 state_nodes.last().unwrap().clone(),
                 act_rec,
@@ -1906,7 +1925,8 @@ pub fn build_counterexample(model: &Model, result: &CheckResult) -> Value {
             ]));
             action_edges.push(edge);
         } else if loop_idx == -1 && !result.finite {
-            let act_rec = action_to_record(model, None, true);
+            // a stuttering step has the action of the step that leads to the last state, as in TLC
+            let act_rec = action_to_record(model, steps.last().and_then(|s| s.action));
             let last = state_nodes.last().unwrap().clone();
             let edge = Value::Tuple(TupleV::rc(vec![last.clone(), act_rec, last]));
             action_edges.push(edge);
