@@ -364,7 +364,7 @@ fn json_node(ev: &Evaluator, v: &Value, o: &mut String) -> R<()> {
     }
     Ok(())
 }
-fn to_json(ev: &Evaluator, v: &Value) -> R<String> {
+pub(crate) fn to_json(ev: &Evaluator, v: &Value) -> R<String> {
     let mut o = String::new();
     json_node(ev, v, &mut o)?;
     Ok(o)

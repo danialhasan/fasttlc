@@ -372,7 +372,7 @@ fn f17_f18_unsupported_verification_flags_fail_closed() {
         &["-postcondition", "Bad", "M.tla"],
         &["-loadTrace", "bogus", "ignored", "M.tla"],
         &["-loadtrace", "json", "t.json", "M.tla"],
-        &["-dumpTrace", "json", "out.json", "M.tla"],
+        &["-dumpTrace", "tla", "out.tla", "M.tla"],
         &["-continue", "M.tla"],
         &["-view", "M.tla"],
         &["-dfid", "5", "M.tla"],

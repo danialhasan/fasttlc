@@ -862,15 +862,20 @@ pub fn sim_json(model: &Model, out: &SimOutcome, opts: &SimOptions, extended: bo
 }
 
 /// Runs a simulation for the command line and prints TLC's output; returns the exit status.
-pub(crate) fn run_cli(rep: &Reporter, model: &Model, opts: &SimOptions, deadlock: bool, json: bool, t0: f64) -> i32 {
+pub(crate) fn run_cli(rep: &Reporter, model: &Model, opts: &SimOptions, deadlock: bool, json: bool, dump_trace: Option<&str>, t0: f64) -> i32 {
     let mut opts = opts.clone();
     opts.check_deadlock = deadlock && model.check_deadlock;
     *rep.init_label.borrow_mut() = Some(init_label(model));
     let out = simulate(model, &opts, &mut CliSim { rep, json });
     let res = &out.result;
     let code = crate::cli::exit_of(res);
+    let dump_err = dump_trace.and_then(|f| crate::cli::write_trace(rep, model, res, f, json).err());
     if json {
-        rep.host.print(&format!("{}\n", sim_json(model, &out, &opts, false)));
+        let mut line = sim_json(model, &out, &opts, false);
+        if let Some(e) = &dump_err {
+            crate::cli::add_dump_error(&mut line, e);
+        }
+        rep.host.print(&format!("{}\n", line));
         return code;
     }
     let summary = || {

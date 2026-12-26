@@ -443,7 +443,7 @@ impl Events for CliEvents<'_> {
     }
 }
 
-const USAGE: &str = concat!("fasttlc ", env!("CARGO_PKG_VERSION"), " - a TLA+ model checker (TLC-compatible command line)\n\nUsage: fasttlc [options] SPEC[.tla]\n\n  -config FILE        configuration file (default: SPEC.cfg)\n  -deadlock           do not check for deadlock\n  -simulate [num=N][,file=PREFIX]   random simulation: generate N behaviors instead of all states\n                      (without num=N it runs until an error is found; with -json the default is 1000)\n  -depth N            simulation: maximal length of a behavior (default 100)\n  -seed N, -aril N    simulation: seed of the random choices (the same seed repeats the run)\n  -tool               machine-readable output (TLC's -tool message framing)\n  -dump [dot[,actionlabels]] FILE   write the reachable state graph\n  -json               print a single JSON result object instead of TLC-style output\n  -workers N|auto     search with N threads (auto: one per core); the result is the same as with 1\n  -store sqlite:FILE  keep the states found in the SQLite database FILE instead of in memory\n                      (one worker; needs a build with the sqlite feature)\n  -lncheck default|final|off   when temporal properties are checked: during the search and at the\n                      end (default), at the end only (final), never (off)\n  -strict-sany        enforce Java SANY syntax, shadowing, LET ordering, and arity checks (exit 150)\n  -fp N, -metadir DIR, ...   accepted for compatibility\n\n       fasttlc conform [options] -trace TRACE SPEC[.tla]\n\n  checks that a recorded run of the real system (JSON Lines) is a behaviour of the spec;\n  exit status 0 conforms, 20 does not conform (see: fasttlc conform -help)\n\nExit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error, 151 config error.\n");
+const USAGE: &str = concat!("fasttlc ", env!("CARGO_PKG_VERSION"), " - a TLA+ model checker (TLC-compatible command line)\n\nUsage: fasttlc [options] SPEC[.tla]\n\n  -config FILE        configuration file (default: SPEC.cfg)\n  -deadlock           do not check for deadlock\n  -simulate [num=N][,file=PREFIX]   random simulation: generate N behaviors instead of all states\n                      (without num=N it runs until an error is found; with -json the default is 1000)\n  -depth N            simulation: maximal length of a behavior (default 100)\n  -seed N, -aril N    simulation: seed of the random choices (the same seed repeats the run)\n  -tool               machine-readable output (TLC's -tool message framing)\n  -dump [dot[,actionlabels]] FILE   write the reachable state graph\n  -dumpTrace json FILE   write the counterexample, if there is one, as JSON\n  -json               print a single JSON result object instead of TLC-style output\n  -workers N|auto     search with N threads (auto: one per core); the result is the same as with 1\n  -store sqlite:FILE  keep the states found in the SQLite database FILE instead of in memory\n                      (one worker; needs a build with the sqlite feature)\n  -lncheck default|final|off   when temporal properties are checked: during the search and at the\n                      end (default), at the end only (final), never (off)\n  -strict-sany        enforce Java SANY syntax, shadowing, LET ordering, and arity checks (exit 150)\n  -fp N, -metadir DIR, ...   accepted for compatibility\n\n       fasttlc conform [options] -trace TRACE SPEC[.tla]\n\n  checks that a recorded run of the real system (JSON Lines) is a behaviour of the spec;\n  exit status 0 conforms, 20 does not conform (see: fasttlc conform -help)\n\nExit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error, 151 config error.\n");
 
 /// `-store sqlite:FILE`: the provider that keeps the states in that database.
 #[cfg(feature = "sqlite")]
@@ -507,6 +507,8 @@ pub struct Opts {
     pub sim: crate::simulate::SimArgs,
     pub store_file: Option<String>,
     pub dump: Option<Dump>,
+    /// `-dumpTrace json FILE`
+    pub dump_trace: Option<String>,
     pub fp_index: Option<i32>,
     pub fp_bits: Option<i32>,
     pub fp_mem: Option<f64>,
@@ -667,7 +669,6 @@ fn is_unsupported_fail_closed_flag(a: &str) -> bool {
         "-inv" | "-invlevel" | "-continue" | "-view" | "-dfid" | "-recover" | "-messagesAsErrors" | "-userFile"
     ) || a.eq_ignore_ascii_case("-postCondition")
         || a.eq_ignore_ascii_case("-loadTrace")
-        || a.eq_ignore_ascii_case("-dumpTrace")
 }
 
 /// Pre-scans `argv` for `-json` in flag position only, skipping operands consumed by other options.
@@ -723,6 +724,7 @@ pub fn parse_cli_args(argv: &[String], initial_props: &BTreeMap<String, String>)
     let mut config: Option<String> = None;
     let (mut deadlock, mut tool, mut json, mut strict_sany) = (true, false, false, false);
     let mut dump: Option<Dump> = None;
+    let mut dump_trace: Option<String> = None;
     let mut simulate = false;
     let mut workers: usize = 1;
     // EVERYSTATE_LNCHECK_FIRST: the number of expanded states at the first periodic liveness check (test hook)
@@ -832,6 +834,20 @@ pub fn parse_cli_args(argv: &[String], initial_props: &BTreeMap<String, String>)
                 } else {
                     dump = Some(Dump { file: x, dot: false, opts: String::new() });
                 }
+            }
+            _ if a.eq_ignore_ascii_case("-dumpTrace") => {
+                let (Some(format), Some(file)) = (argv.get(i + 1), argv.get(i + 2).filter(|f| !f.is_empty())) else {
+                    return Err(CliExit::err(json_requested, "Error: Error: A format and a file name for dumping traces required.", false));
+                };
+                if !format.eq_ignore_ascii_case("json") {
+                    return Err(CliExit::err(
+                        json_requested,
+                        &format!("Error: Error: the -dumpTrace format {} is not supported by fasttlc (expected json).", format),
+                        false,
+                    ));
+                }
+                dump_trace = Some(file.clone());
+                i += 2;
             }
             "-simulate" | "-generate" | "-depth" | "-seed" | "-aril" => {
                 if a == "-simulate" {
@@ -1055,6 +1071,7 @@ pub fn parse_cli_args(argv: &[String], initial_props: &BTreeMap<String, String>)
         sim,
         store_file,
         dump,
+        dump_trace,
         fp_index,
         fp_bits,
         fp_mem,
@@ -1154,7 +1171,7 @@ fn run_cli_with_props(argv: &[String], host: HostRef, library_paths: &[String], 
     let _props_guard = JvmPropsGuard::enter(opts.jvm_props.clone());
     let _strict_guard = crate::modules::StrictSanyGuard::enter(opts.strict_sany);
     let _json_guard = crate::host::JsonModeGuard::enter(opts.json);
-    let Opts { spec, config, deadlock, tool, json, workers, lncheck, sim, mut store_file, dump, warnings, .. } = opts;
+    let Opts { spec, config, deadlock, tool, json, workers, lncheck, sim, mut store_file, dump, dump_trace, warnings, .. } = opts;
     if !json {
         for w in &warnings {
             host.print(&format!("{}\n", w));
@@ -1353,7 +1370,7 @@ fn run_cli_with_props(argv: &[String], host: HostRef, library_paths: &[String], 
         rep.msg(2185, 0, &format!("Starting... ({})", rep.now()));
     }
     if let Some(o) = &sim {
-        let code = crate::simulate::run_cli(&rep, &model, o, deadlock, json, t0);
+        let code = crate::simulate::run_cli(&rep, &model, o, deadlock, json, dump_trace.as_deref(), t0);
         return if json { code } else { finish(code) };
     }
     let mut events = CliEvents { rep: &rep, json, first: true };
@@ -1384,17 +1401,15 @@ fn run_cli_with_props(argv: &[String], host: HostRef, library_paths: &[String], 
             dump_err = Some(msg);
         }
     }
+    if let Some(e) = dump_trace.and_then(|f| write_trace(&rep, &model, &res, &f, json).err()) {
+        dump_err.get_or_insert(e);
+    }
     let model_code = exit_of(&res);
     let final_code = if dump_err.is_some() && model_code == 0 { 1 } else { model_code };
     if json {
         let mut line = result_json(&model, &res, false);
         if let Some(err_msg) = &dump_err {
-            if line.ends_with('}') {
-                line.pop();
-                line.push_str(",\"dumpError\":");
-                json_str(err_msg, &mut line);
-                line.push('}');
-            }
+            add_dump_error(&mut line, err_msg);
         }
         host.print(&format!("{}\n", line));
         return final_code;
@@ -1671,6 +1686,57 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
     }
     if res.print_summary {
         summary();
+    }
+}
+
+/// Adds the field `dumpError` to a JSON result object.
+pub(crate) fn add_dump_error(line: &mut String, msg: &str) {
+    if line.ends_with('}') {
+        line.pop();
+        line.push_str(",\"dumpError\":");
+        json_str(msg, line);
+        line.push('}');
+    }
+}
+
+/// `-dumpTrace json FILE`: writes `[counterexample |-> CounterExample, vars |-> ...]` as TLC's module
+/// _JsonTrace does. Like TLC, no file is written without a counterexample or after an evaluation error.
+pub(crate) fn write_trace(rep: &Reporter, model: &Model, res: &CheckResult, file: &str, json: bool) -> Result<(), String> {
+    use crate::value::{make_record, mk_set, Value};
+    let has_trace = res.trace.as_ref().is_some_and(|t| !t.is_empty());
+    if !has_trace || res.status == "error" {
+        return Ok(());
+    }
+    let ce = crate::liveness::build_counterexample(model, res);
+    let mut vars: Vec<Value> = vec![];
+    if let Value::Record(r) = &ce {
+        if let Some(Value::Set(states)) = r.get(str_id("state")) {
+            for s in states.elems().map_err(|e| crate::liveness::describe(&e))? {
+                if let Value::Tuple(t) = s {
+                    if let Value::Record(st) = &t[1] {
+                        vars.extend(st.names.iter().map(|n| Value::Str(*n)));
+                    }
+                }
+            }
+        }
+    }
+    let written = mk_set(vars)
+        .and_then(|vars| crate::community::to_json(model.ev, &make_record(&[str_id("counterexample"), str_id("vars")], vec![ce, vars])))
+        .map_err(|e| crate::liveness::describe(&e))
+        .and_then(|text| rep.host.write_file(file, text.as_bytes()));
+    match written {
+        Ok(()) => {
+            if !json {
+                rep.plain(&format!("\"CounterExample written: {}\"", file));
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let msg = format!("Failed to write the counterexample: {}", e);
+            #[cfg(not(target_arch = "wasm32"))]
+            eprintln!("Error: {}", msg);
+            Err(msg)
+        }
     }
 }
 
